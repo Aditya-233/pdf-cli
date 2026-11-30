@@ -94,12 +94,42 @@ def parse_proc_maps(text: str) -> list[dict[str, Any]]:
     return maps
 
 
+def _is_allocator_lib(path: str) -> bool:
+    """Return True if path belongs to libtcmalloc or libprofiler."""
+    if not path:
+        return False
+    base = os.path.basename(path).lower()
+    return "tcmalloc" in base or "libprofiler" in base
+
+
+def _build_map_index(maps: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[int]]:
+    """Pre-index memory mappings sorted by start address for binary search."""
+    sorted_maps = sorted(maps, key=lambda m: (m["start"], m["end"]))
+    starts = [m["start"] for m in sorted_maps]
+    return sorted_maps, starts
+
+
+def _lookup_map(
+    pc: int, sorted_maps: list[dict[str, Any]], starts: list[int]
+) -> dict[str, Any] | None:
+    """Find the memory mapping containing pc using bisect."""
+    if not sorted_maps:
+        return None
+    idx = bisect.bisect_right(starts, pc) - 1
+    if idx >= 0:
+        m = sorted_maps[idx]
+        if m["start"] <= pc < m["end"]:
+            return m
+    return None
+
+
 def parse_cpu_profile(data: bytes) -> dict[str, Any]:
     """Parse a 64-bit gperftools CPUPROFILE binary buffer."""
     if len(data) < 40:
         return {
             "period_us": 0,
             "total_samples": 0,
+            "samples": [],
             "self_counts": {},
             "cum_counts": {},
             "maps": [],
@@ -108,6 +138,7 @@ def parse_cpu_profile(data: bytes) -> dict[str, Any]:
     _h0, _h1, _h2, period_us, _h4 = struct.unpack_from("<QQQQQ", data, 0)
     offset = 40
     total_samples = 0
+    samples: list[tuple[int, tuple[int, ...]]] = []
     self_counts: dict[int, int] = defaultdict(int)
     cum_counts: dict[int, int] = defaultdict(int)
 
@@ -127,6 +158,7 @@ def parse_cpu_profile(data: bytes) -> dict[str, Any]:
         pcs = struct.unpack_from(f"<{depth}Q", data, offset)
         offset += depth * 8
         total_samples += count
+        samples.append((count, pcs))
         self_counts[pcs[0]] += count
         for pc in set(pcs):
             cum_counts[pc] += count
@@ -136,6 +168,7 @@ def parse_cpu_profile(data: bytes) -> dict[str, Any]:
     return {
         "period_us": period_us,
         "total_samples": total_samples,
+        "samples": samples,
         "self_counts": dict(self_counts),
         "cum_counts": dict(cum_counts),
         "maps": maps,
@@ -165,6 +198,7 @@ def parse_heap_profile(text: str) -> dict[str, Any]:
     parts = text.split("MAPPED_LIBRARIES:", 1)
     body = parts[0]
     maps = parse_proc_maps(parts[1]) if len(parts) > 1 else []
+    sorted_maps, map_starts = _build_map_index(maps)
 
     total_inuse_obj = 0
     total_inuse_bytes = 0
@@ -181,6 +215,8 @@ def parse_heap_profile(text: str) -> dict[str, Any]:
     cum_inuse_obj: dict[int, int] = defaultdict(int)
     cum_alloc_bytes: dict[int, int] = defaultdict(int)
     cum_alloc_obj: dict[int, int] = defaultdict(int)
+
+    samples: list[dict[str, Any]] = []
 
     sum_inuse_obj = 0
     sum_inuse_bytes = 0
@@ -221,13 +257,34 @@ def parse_heap_profile(text: str) -> dict[str, Any]:
         sum_alloc_obj += alloc_obj
         sum_alloc_bytes += alloc_bytes
 
-        leaf = pcs[0]
+        # Skip leading allocator/profiler frames (libtcmalloc*, libprofiler*)
+        start_idx = 0
+        while start_idx < len(pcs):
+            m = _lookup_map(pcs[start_idx], sorted_maps, map_starts)
+            if m is not None and _is_allocator_lib(m["path"]):
+                start_idx += 1
+            else:
+                break
+        effective_pcs = pcs[start_idx:] if start_idx < len(pcs) else pcs
+        leaf = effective_pcs[0]
+
+        samples.append(
+            {
+                "inuse_objects": inuse_obj,
+                "inuse_bytes": inuse_bytes,
+                "alloc_objects": alloc_obj,
+                "alloc_bytes": alloc_bytes,
+                "pcs": effective_pcs,
+                "leaf": leaf,
+            }
+        )
+
         self_inuse_obj[leaf] += inuse_obj
         self_inuse_bytes[leaf] += inuse_bytes
         self_alloc_obj[leaf] += alloc_obj
         self_alloc_bytes[leaf] += alloc_bytes
 
-        for pc in set(pcs):
+        for pc in set(effective_pcs):
             cum_inuse_obj[pc] += inuse_obj
             cum_inuse_bytes[pc] += inuse_bytes
             cum_alloc_obj[pc] += alloc_obj
@@ -244,6 +301,7 @@ def parse_heap_profile(text: str) -> dict[str, Any]:
         "total_inuse_bytes": total_inuse_bytes,
         "total_alloc_objects": total_alloc_obj,
         "total_alloc_bytes": total_alloc_bytes,
+        "samples": samples,
         "self_inuse_objects": dict(self_inuse_obj),
         "self_inuse_bytes": dict(self_inuse_bytes),
         "self_alloc_objects": dict(self_alloc_obj),
@@ -306,10 +364,8 @@ class Symbolizer:
         return None
 
     def _find_mapping(self, pc: int, maps: list[dict[str, Any]]) -> dict[str, Any] | None:
-        for m in maps:
-            if m["start"] <= pc < m["end"]:
-                return m
-        return None
+        sorted_maps, starts = _build_map_index(maps)
+        return _lookup_map(pc, sorted_maps, starts)
 
     def _is_target_binary(self, map_path: str) -> bool:
         if not map_path or self.bin_path is None:
@@ -329,9 +385,10 @@ class Symbolizer:
         """Symbolize a batch of runtime PCs given /proc/self/maps."""
         result: dict[int, dict[str, Any]] = {}
         bin_queries: list[tuple[int, int]] = []  # (pc, elf_addr)
+        sorted_maps, map_starts = _build_map_index(maps)
 
         for pc in pcs:
-            m = self._find_mapping(pc, maps)
+            m = _lookup_map(pc, sorted_maps, map_starts)
             if m is None:
                 result[pc] = {"function": f"0x{pc:x}", "file": "", "line": 0}
                 continue
@@ -408,14 +465,38 @@ class Symbolizer:
 
 def _split_file_line(loc: str) -> tuple[str, int]:
     if ":" not in loc:
-        return loc, 0
+        return ("" if loc == "??" else loc), 0
     file_part, line_part = loc.rsplit(":", 1)
+    if file_part == "??":
+        file_part = ""
     # Strip optional discriminator like "123 (discriminator 1)"
     line_num_str = line_part.split()[0] if line_part else "0"
     try:
         return file_part, int(line_num_str)
     except ValueError:
         return file_part, 0
+
+
+def _format_location(file_path: str, line_no: int) -> str:
+    if not file_path or file_path == "??":
+        return ""
+    if line_no > 0:
+        return f" ({file_path}:{line_no})"
+    return f" ({file_path})"
+
+
+def parse_app_trace_label(label: str) -> tuple[str, int]:
+    """Extract (doc, run_id) from an app_trace_<doc>_run<id> filename stem."""
+    m = re.match(r"^(.*)_run(\d+)$", label)
+    if m:
+        doc = m.group(1)
+        run_id = int(m.group(2))
+    else:
+        doc = label
+        run_id = 1
+    if doc == "ctrlc":
+        doc = "ctrl_c_verify"
+    return doc, run_id
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -439,21 +520,70 @@ def build_trace_events(
     pty_events: list[dict[str, Any]],
     app_traces: dict[str, list[dict[str, Any]]],
 ) -> dict[str, Any]:
-    """Merge PTY events and app_trace_*.jsonl events into Chrome Trace Event format."""
+    """Merge PTY events and app_trace_*.jsonl events into aligned Chrome Trace Event format."""
     events: list[dict[str, Any]] = []
 
+    t0 = min((int(ev.get("ts_start_us", 0)) for ev in pty_events if "ts_start_us" in ev), default=0)
+
+    run_start_us: dict[tuple[str, int], int] = {}
+    pid_map: dict[tuple[str, int], int] = {}
+
+    def ensure_pid(key: tuple[str, int]) -> int:
+        if key not in pid_map:
+            pid_map[key] = len(pid_map) + 1
+        return pid_map[key]
+
     for ev in pty_events:
+        doc = str(ev.get("doc", "unknown"))
+        run_id = int(ev.get("run_id", 1))
+        key = (doc, run_id)
+        ensure_pid(key)
+        ts_start = int(ev.get("ts_start_us", 0))
+        if key not in run_start_us:
+            run_start_us[key] = ts_start
+        elif ev.get("scenario") == "S01" or ev.get("action") in (
+            "startup",
+            "multitab_startup",
+            "ctrl_c_startup",
+        ):
+            run_start_us[key] = ts_start
+        elif ts_start < run_start_us[key]:
+            run_start_us[key] = ts_start
+
+    parsed_app_traces: list[tuple[tuple[str, int], list[dict[str, Any]]]] = []
+    for label, records in sorted(app_traces.items()):
+        key = parse_app_trace_label(label)
+        ensure_pid(key)
+        parsed_app_traces.append((key, records))
+
+    # Chrome Trace metadata events ("ph": "M") per (doc, run_id)
+    for (doc, run_id), pid in pid_map.items():
+        events.append(
+            {
+                "ph": "M",
+                "pid": pid,
+                "tid": 0,
+                "name": "process_name",
+                "args": {"name": f"{doc} (run {run_id})"},
+            }
+        )
+
+    for ev in pty_events:
+        doc = str(ev.get("doc", "unknown"))
+        run_id = int(ev.get("run_id", 1))
+        key = (doc, run_id)
         events.append(
             {
                 "ph": "X",
                 "cat": "pty",
                 "name": f"{ev.get('scenario', '')}:{ev.get('action', '')}",
-                "ts": ev.get("ts_start_us", 0),
-                "dur": ev.get("latency_us", 0),
-                "pid": ev.get("run_id", 1),
+                "ts": int(ev.get("ts_start_us", 0)) - t0,
+                "dur": int(ev.get("latency_us", 0)),
+                "pid": pid_map[key],
                 "tid": 0,
                 "args": {
-                    "doc": ev.get("doc", ""),
+                    "doc": doc,
+                    "run_id": run_id,
                     "ttfb_us": ev.get("ttfb_us", 0),
                     "bytes_total": ev.get("bytes_total", 0),
                     "sixel_bytes": ev.get("sixel_bytes", 0),
@@ -463,17 +593,25 @@ def build_trace_events(
             }
         )
 
-    for label, records in sorted(app_traces.items()):
-        pid: int | str = label
-        m = re.search(r"_run(\d+)$", label)
-        if m:
-            pid = int(m.group(1))
+    for key, records in parsed_app_traces:
+        pid = pid_map[key]
+        shift_us = 0
+        if key in run_start_us and records:
+            s01_start = run_start_us[key]
+            min_app_ts = min(int(rec.get("ts_us", 0)) for rec in records)
+            if min_app_ts < s01_start:
+                shift_us = s01_start - t0
+            else:
+                shift_us = -t0
+        elif key in run_start_us:
+            shift_us = run_start_us[key] - t0
+
         for rec in records:
             item: dict[str, Any] = {
                 "ph": rec.get("ph", "i"),
                 "cat": rec.get("cat", "app"),
                 "name": rec.get("name", "unknown"),
-                "ts": rec.get("ts_us", 0),
+                "ts": int(rec.get("ts_us", 0)) + shift_us,
                 "pid": pid,
                 "tid": 1,
             }
@@ -483,7 +621,7 @@ def build_trace_events(
                 item["args"] = rec["args"]
             events.append(item)
 
-    events.sort(key=lambda e: e.get("ts", 0))
+    events.sort(key=lambda e: (0 if e.get("ph") == "M" else 1, e.get("ts", 0)))
     return {"traceEvents": events}
 
 
@@ -506,6 +644,154 @@ def _aggregate_scenarios(events: list[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
+MALLINFO2_FIELDS = (
+    "arena",
+    "ordblks",
+    "hblks",
+    "hblkhd",
+    "uordblks",
+    "fordblks",
+    "keepcost",
+)
+
+
+def _aggregate_app_traces(doc_traces: dict[int, list[dict[str, Any]]]) -> dict[str, Any]:
+    """Aggregate internal span percentiles, Sixel LUT totals, and mallinfo2 deltas."""
+    span_durs: dict[str, list[int]] = defaultdict(list)
+    sixel_lut = {
+        "events": 0,
+        "total_px": 0,
+        "bg_hits": 0,
+        "lut_hits": 0,
+        "lut_misses": 0,
+        "hit_rate_pct": 0.0,
+    }
+    mallinfo2_per_run: list[dict[str, Any]] = []
+
+    for run_id, records in sorted(doc_traces.items()):
+        snaps: dict[str, dict[str, int]] = {}
+        for rec in records:
+            ph = rec.get("ph")
+            name = rec.get("name", "")
+            if ph == "X" and "dur_us" in rec:
+                span_durs[name].append(int(rec["dur_us"]))
+            if name == "sixel.quantize_lut":
+                args = rec.get("args", {})
+                sixel_lut["events"] += 1
+                sixel_lut["total_px"] += int(args.get("total_px", 0))
+                sixel_lut["bg_hits"] += int(args.get("bg_hits", 0))
+                sixel_lut["lut_hits"] += int(args.get("lut_hits", 0))
+                sixel_lut["lut_misses"] += int(args.get("lut_misses", 0))
+            elif name == "mem.snapshot":
+                args = rec.get("args", {})
+                slabel = args.get("label")
+                if slabel:
+                    snaps[str(slabel)] = {k: int(args.get(k, 0)) for k in MALLINFO2_FIELDS}
+
+        if "startup" in snaps or "shutdown" in snaps:
+            st = snaps.get("startup", {})
+            sh = snaps.get("shutdown", {})
+            delta = (
+                {k: sh.get(k, 0) - st.get(k, 0) for k in MALLINFO2_FIELDS}
+                if (st and sh)
+                else {}
+            )
+            mallinfo2_per_run.append(
+                {"run_id": run_id, "startup": st, "shutdown": sh, "delta": delta}
+            )
+
+    if sixel_lut["total_px"] > 0:
+        sixel_lut["hit_rate_pct"] = (
+            (sixel_lut["bg_hits"] + sixel_lut["lut_hits"]) / sixel_lut["total_px"] * 100.0
+        )
+
+    internal_spans = {
+        name: compute_stats(durs) for name, durs in sorted(span_durs.items())
+    }
+
+    mallinfo2: dict[str, Any] = {}
+    if mallinfo2_per_run:
+        with_both = [r for r in mallinfo2_per_run if r["delta"]]
+        if with_both:
+            n = len(with_both)
+            mallinfo2["startup"] = {
+                k: sum(r["startup"][k] for r in with_both) / n for k in MALLINFO2_FIELDS
+            }
+            mallinfo2["shutdown"] = {
+                k: sum(r["shutdown"][k] for r in with_both) / n for k in MALLINFO2_FIELDS
+            }
+            mallinfo2["delta"] = {
+                k: sum(r["delta"][k] for r in with_both) / n for k in MALLINFO2_FIELDS
+            }
+        mallinfo2["per_run"] = mallinfo2_per_run
+
+    return {
+        "internal_spans": internal_spans,
+        "sixel_lut": sixel_lut,
+        "mallinfo2": mallinfo2,
+    }
+
+
+def _aggregate_os_metrics(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate rusage and /proc peak metrics across runs."""
+    rusage_keys = (
+        "ru_utime_us",
+        "ru_stime_us",
+        "ru_maxrss_kb",
+        "ru_minflt",
+        "ru_majflt",
+        "ru_nvcsw",
+        "ru_nivcsw",
+        "ru_inblock",
+        "ru_oublock",
+    )
+    proc_keys = (
+        "vm_hwm_kb",
+        "vm_rss_kb",
+        "pss_kb",
+        "rss_anon_kb",
+        "rss_file_kb",
+        "rchar",
+        "wchar",
+        "read_bytes",
+    )
+    out: dict[str, Any] = {}
+    for k in rusage_keys:
+        out[k] = compute_stats([r.get("rusage", {}).get(k, 0) for r in runs])
+    for k in proc_keys:
+        out[k] = compute_stats([r.get("proc_peak", {}).get(k, 0) for r in runs])
+    return out
+
+
+def _build_group_summary(
+    evs: list[dict[str, Any]],
+    runs: list[dict[str, Any]],
+    doc_traces: dict[int, list[dict[str, Any]]],
+) -> dict[str, Any]:
+    os_agg = _aggregate_os_metrics(runs)
+    trace_agg = _aggregate_app_traces(doc_traces)
+    peak_rss = max((r.get("proc_peak", {}).get("vm_rss_kb", 0) for r in runs), default=0)
+    peak_hwm = max((r.get("proc_peak", {}).get("vm_hwm_kb", 0) for r in runs), default=0)
+    peak_pss = max((r.get("proc_peak", {}).get("pss_kb", 0) for r in runs), default=0)
+    return {
+        "runs": len(runs) if runs else len({e.get("run_id") for e in evs}),
+        "restore_verified_all": (
+            all(r.get("restore_verified", False) for r in runs) if runs else True
+        ),
+        "timed_out_count": sum(1 for e in evs if e.get("timed_out")),
+        "peak_rss_kb": float(peak_rss),
+        "peak_hwm_kb": float(peak_hwm),
+        "peak_pss_kb": float(peak_pss),
+        "utime_us": os_agg["ru_utime_us"],
+        "stime_us": os_agg["ru_stime_us"],
+        "os_metrics": os_agg,
+        "scenarios": _aggregate_scenarios(evs),
+        "internal_spans": trace_agg["internal_spans"],
+        "sixel_lut": trace_agg["sixel_lut"],
+        "mallinfo2": trace_agg["mallinfo2"],
+    }
+
+
 def _aggregate_cpu_hotspots(
     prof_files: list[Path], symbolizer: Symbolizer
 ) -> tuple[int, list[dict[str, Any]]]:
@@ -517,29 +803,28 @@ def _aggregate_cpu_hotspots(
     for prof_path in prof_files:
         parsed = parse_cpu_profile(prof_path.read_bytes())
         total_samples += parsed["total_samples"]
-        all_pcs = sorted(set(parsed["self_counts"]) | set(parsed["cum_counts"]))
+        samples: list[tuple[int, tuple[int, ...]]] = parsed.get("samples", [])
+        all_pcs = sorted({pc for _cnt, pcs in samples for pc in pcs})
         sym_map = symbolizer.symbolize_batch(all_pcs, parsed["maps"])
 
-        # Collapse PCs by function name per profile
-        func_seen_cum: dict[str, int] = defaultdict(int)
-        for pc, cnt in parsed["self_counts"].items():
-            info = sym_map[pc]
-            fname = info["function"]
-            by_func_self[fname] += cnt
-            if fname not in func_loc and info["file"]:
-                func_loc[fname] = (info["file"], info["line"])
+        for count, pcs in samples:
+            if not pcs:
+                continue
+            leaf_info = sym_map[pcs[0]]
+            leaf_fname = leaf_info["function"]
+            by_func_self[leaf_fname] += count
+            if leaf_fname not in func_loc and leaf_info["file"]:
+                func_loc[leaf_fname] = (leaf_info["file"], leaf_info["line"])
 
-        for pc, cnt in parsed["cum_counts"].items():
-            info = sym_map[pc]
-            fname = info["function"]
-            # Take max across PCs in the same function for cumulative count
-            if cnt > func_seen_cum[fname]:
-                func_seen_cum[fname] = cnt
-            if fname not in func_loc and info["file"]:
-                func_loc[fname] = (info["file"], info["line"])
-
-        for fname, cnt in func_seen_cum.items():
-            by_func_cum[fname] += cnt
+            seen_funcs: set[str] = set()
+            for pc in pcs:
+                info = sym_map[pc]
+                fname = info["function"]
+                if fname not in func_loc and info["file"]:
+                    func_loc[fname] = (info["file"], info["line"])
+                if fname not in seen_funcs:
+                    seen_funcs.add(fname)
+                    by_func_cum[fname] += count
 
     hotspots: list[dict[str, Any]] = []
     all_funcs = set(by_func_self) | set(by_func_cum)
@@ -573,7 +858,16 @@ def _aggregate_heap_hotspots(
         "alloc_bytes": 0,
     }
     by_func: dict[str, dict[str, int]] = defaultdict(
-        lambda: {"inuse_bytes": 0, "inuse_objects": 0, "alloc_bytes": 0, "alloc_objects": 0}
+        lambda: {
+            "inuse_bytes": 0,
+            "inuse_objects": 0,
+            "cum_inuse_bytes": 0,
+            "cum_inuse_objects": 0,
+            "alloc_bytes": 0,
+            "alloc_objects": 0,
+            "cum_alloc_bytes": 0,
+            "cum_alloc_objects": 0,
+        }
     )
     func_loc: dict[str, tuple[str, int]] = {}
 
@@ -584,20 +878,34 @@ def _aggregate_heap_hotspots(
         totals["alloc_objects"] += parsed["total_alloc_objects"]
         totals["alloc_bytes"] += parsed["total_alloc_bytes"]
 
-        all_pcs = sorted(
-            set(parsed["self_inuse_bytes"]) | set(parsed["self_alloc_bytes"])
-        )
+        samples = parsed.get("samples", [])
+        all_pcs = sorted({pc for s in samples for pc in s["pcs"]})
         sym_map = symbolizer.symbolize_batch(all_pcs, parsed["maps"])
-        for pc in all_pcs:
-            info = sym_map[pc]
-            fname = info["function"]
-            entry = by_func[fname]
-            entry["inuse_bytes"] += parsed["self_inuse_bytes"].get(pc, 0)
-            entry["inuse_objects"] += parsed["self_inuse_objects"].get(pc, 0)
-            entry["alloc_bytes"] += parsed["self_alloc_bytes"].get(pc, 0)
-            entry["alloc_objects"] += parsed["self_alloc_objects"].get(pc, 0)
-            if fname not in func_loc and info["file"]:
-                func_loc[fname] = (info["file"], info["line"])
+
+        for s in samples:
+            leaf_info = sym_map[s["leaf"]]
+            leaf_fname = leaf_info["function"]
+            leaf_entry = by_func[leaf_fname]
+            leaf_entry["inuse_bytes"] += s["inuse_bytes"]
+            leaf_entry["inuse_objects"] += s["inuse_objects"]
+            leaf_entry["alloc_bytes"] += s["alloc_bytes"]
+            leaf_entry["alloc_objects"] += s["alloc_objects"]
+            if leaf_fname not in func_loc and leaf_info["file"]:
+                func_loc[leaf_fname] = (leaf_info["file"], leaf_info["line"])
+
+            seen_funcs: set[str] = set()
+            for pc in s["pcs"]:
+                info = sym_map[pc]
+                fname = info["function"]
+                if fname not in func_loc and info["file"]:
+                    func_loc[fname] = (info["file"], info["line"])
+                if fname not in seen_funcs:
+                    seen_funcs.add(fname)
+                    entry = by_func[fname]
+                    entry["cum_inuse_bytes"] += s["inuse_bytes"]
+                    entry["cum_inuse_objects"] += s["inuse_objects"]
+                    entry["cum_alloc_bytes"] += s["alloc_bytes"]
+                    entry["cum_alloc_objects"] += s["alloc_objects"]
 
     hotspots: list[dict[str, Any]] = []
     tot_inuse = totals["inuse_bytes"]
@@ -609,46 +917,144 @@ def _aggregate_heap_hotspots(
                 "function": fname,
                 "inuse_bytes": stats["inuse_bytes"],
                 "inuse_objects": stats["inuse_objects"],
+                "cum_inuse_bytes": stats["cum_inuse_bytes"],
+                "cum_inuse_objects": stats["cum_inuse_objects"],
                 "alloc_bytes": stats["alloc_bytes"],
                 "alloc_objects": stats["alloc_objects"],
+                "cum_alloc_bytes": stats["cum_alloc_bytes"],
+                "cum_alloc_objects": stats["cum_alloc_objects"],
                 "inuse_pct": (stats["inuse_bytes"] / tot_inuse * 100.0) if tot_inuse else 0.0,
+                "cum_inuse_pct": (
+                    (stats["cum_inuse_bytes"] / tot_inuse * 100.0) if tot_inuse else 0.0
+                ),
                 "alloc_pct": (stats["alloc_bytes"] / tot_alloc * 100.0) if tot_alloc else 0.0,
+                "cum_alloc_pct": (
+                    (stats["cum_alloc_bytes"] / tot_alloc * 100.0) if tot_alloc else 0.0
+                ),
                 "file": file_path,
                 "line": line_no,
             }
         )
 
-    hotspots.sort(key=lambda h: (-h["inuse_bytes"], -h["alloc_bytes"], h["function"]))
+    hotspots.sort(
+        key=lambda h: (
+            -h["inuse_bytes"],
+            -h["cum_inuse_bytes"],
+            -h["alloc_bytes"],
+            -h["cum_alloc_bytes"],
+            h["function"],
+        )
+    )
     return totals, hotspots
 
 
-def format_cpu_hotspots(hotspots: list[dict[str, Any]], total_samples: int, limit: int = 30) -> str:
-    lines = [f"CPU Hotspots (total samples: {total_samples})", "-" * 80]
-    lines.append(f"{'Self%':>7} {'Cum%':>7} {'Self':>8} {'Cum':>8}  Function")
-    for h in hotspots[:limit]:
-        loc = f" ({h['file']}:{h['line']})" if h.get("file") else ""
-        lines.append(
-            f"{h['self_pct']:6.2f}% {h['cum_pct']:6.2f}% "
-            f"{h['self_samples']:8d} {h['cum_samples']:8d}  {h['function']}{loc}"
-        )
+def format_cpu_hotspots(
+    hotspots: list[dict[str, Any]], total_samples: int, limit: int = 25
+) -> str:
+    by_self = sorted(
+        hotspots, key=lambda h: (-h["self_samples"], -h["cum_samples"], h["function"])
+    )
+    by_cum = sorted(
+        hotspots, key=lambda h: (-h["cum_samples"], -h["self_samples"], h["function"])
+    )
+
+    def render_table(title: str, rows: list[dict[str, Any]]) -> list[str]:
+        out = [title, "-" * 80]
+        out.append(f"{'Self%':>7} {'Cum%':>7} {'Self':>8} {'Cum':>8}  Function")
+        for h in rows[:limit]:
+            loc = _format_location(h.get("file", ""), h.get("line", 0))
+            out.append(
+                f"{h['self_pct']:6.2f}% {h['cum_pct']:6.2f}% "
+                f"{h['self_samples']:8d} {h['cum_samples']:8d}  {h['function']}{loc}"
+            )
+        return out
+
+    lines = [f"CPU Hotspots (total samples: {total_samples})", ""]
+    lines.extend(render_table(f"=== Top {limit} Self-Time ===", by_self))
+    lines.append("")
+    lines.extend(render_table(f"=== Top {limit} Cumulative-Time ===", by_cum))
     return "\n".join(lines) + "\n"
 
 
 def format_heap_hotspots(
-    hotspots: list[dict[str, Any]], totals: dict[str, int], limit: int = 30
+    hotspots: list[dict[str, Any]], totals: dict[str, int], limit: int = 25
 ) -> str:
+    by_inuse = sorted(
+        hotspots,
+        key=lambda h: (
+            -h["inuse_bytes"],
+            -h.get("cum_inuse_bytes", 0),
+            -h["alloc_bytes"],
+            h["function"],
+        ),
+    )
+    by_alloc = sorted(
+        hotspots,
+        key=lambda h: (
+            -h["alloc_bytes"],
+            -h.get("cum_alloc_bytes", 0),
+            -h["inuse_bytes"],
+            h["function"],
+        ),
+    )
+    by_cum_alloc = sorted(
+        hotspots,
+        key=lambda h: (
+            -h.get("cum_alloc_bytes", 0),
+            -h["alloc_bytes"],
+            -h.get("cum_inuse_bytes", 0),
+            h["function"],
+        ),
+    )
+
     lines = [
         f"Heap Hotspots (inuse: {totals['inuse_bytes']} B / {totals['inuse_objects']} objs, "
         f"alloc: {totals['alloc_bytes']} B / {totals['alloc_objects']} objs)",
-        "-" * 88,
-        f"{'Inuse%':>7} {'InuseB':>12} {'Alloc%':>7} {'AllocB':>12}  Function",
+        "",
+        f"=== Top {limit} Live (inuse_bytes) ===",
+        "-" * 108,
+        f"{'Inuse%':>7} {'InuseB':>12} {'CumIn%':>7} {'CumInuseB':>12} {'AllocB':>12} {'CumAllocB':>12}  Function",
     ]
-    for h in hotspots[:limit]:
-        loc = f" ({h['file']}:{h['line']})" if h.get("file") else ""
+    for h in by_inuse[:limit]:
+        loc = _format_location(h.get("file", ""), h.get("line", 0))
         lines.append(
             f"{h['inuse_pct']:6.2f}% {h['inuse_bytes']:12d} "
-            f"{h['alloc_pct']:6.2f}% {h['alloc_bytes']:12d}  {h['function']}{loc}"
+            f"{h.get('cum_inuse_pct', 0.0):6.2f}% {h.get('cum_inuse_bytes', 0):12d} "
+            f"{h['alloc_bytes']:12d} {h.get('cum_alloc_bytes', 0):12d}  {h['function']}{loc}"
         )
+
+    lines.extend(
+        [
+            "",
+            f"=== Top {limit} Total-Allocated (alloc_bytes) ===",
+            "-" * 108,
+            f"{'Alloc%':>7} {'AllocB':>12} {'CumAl%':>7} {'CumAllocB':>12} {'InuseB':>12} {'CumInuseB':>12}  Function",
+        ]
+    )
+    for h in by_alloc[:limit]:
+        loc = _format_location(h.get("file", ""), h.get("line", 0))
+        lines.append(
+            f"{h['alloc_pct']:6.2f}% {h['alloc_bytes']:12d} "
+            f"{h.get('cum_alloc_pct', 0.0):6.2f}% {h.get('cum_alloc_bytes', 0):12d} "
+            f"{h['inuse_bytes']:12d} {h.get('cum_inuse_bytes', 0):12d}  {h['function']}{loc}"
+        )
+
+    lines.extend(
+        [
+            "",
+            f"=== Top {limit} Cumulative Total-Allocated (cum_alloc_bytes) ===",
+            "-" * 108,
+            f"{'CumAl%':>7} {'CumAllocB':>12} {'Alloc%':>7} {'AllocB':>12} {'CumInuseB':>12}  Function",
+        ]
+    )
+    for h in by_cum_alloc[:limit]:
+        loc = _format_location(h.get("file", ""), h.get("line", 0))
+        lines.append(
+            f"{h.get('cum_alloc_pct', 0.0):6.2f}% {h.get('cum_alloc_bytes', 0):12d} "
+            f"{h['alloc_pct']:6.2f}% {h['alloc_bytes']:12d} "
+            f"{h.get('cum_inuse_bytes', 0):12d}  {h['function']}{loc}"
+        )
+
     return "\n".join(lines) + "\n"
 
 
@@ -713,19 +1119,57 @@ def format_baseline_diff(deltas: list[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def format_console_summary(summary: dict[str, Any]) -> str:
-    lines = ["=== pdf-cli Benchmark Summary ==="]
-    for doc_name, doc_data in summary.get("documents", {}).items():
+def _format_group_console(title: str, gdata: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    if "runs" in gdata:
         lines.append(
-            f"\nDocument: {doc_name} (runs={doc_data['runs']}, "
-            f"peak_rss={doc_data['peak_rss_kb']:.0f} KB, "
-            f"restore_ok={doc_data['restore_verified_all']}, "
-            f"timeouts={doc_data['timed_out_count']})"
+            f"\n{title} (runs={gdata['runs']}, "
+            f"peak_rss={gdata.get('peak_rss_kb', 0.0):.0f} KB, "
+            f"restore_ok={gdata.get('restore_verified_all', True)}, "
+            f"timeouts={gdata.get('timed_out_count', 0)})"
         )
+    else:
+        lines.append(f"\n{title}:")
+
+    os_m = gdata.get("os_metrics", {})
+    if os_m and os_m.get("ru_maxrss_kb", {}).get("count", 0) > 0:
+        lines.append(
+            "  OS/IO: "
+            f"maxrss={os_m['ru_maxrss_kb']['max']:.0f} KB, "
+            f"minflt={os_m['ru_minflt']['mean']:.0f}, "
+            f"majflt={os_m['ru_majflt']['mean']:.0f}, "
+            f"nvcsw={os_m['ru_nvcsw']['mean']:.0f}, "
+            f"nivcsw={os_m['ru_nivcsw']['mean']:.0f}, "
+            f"rchar={os_m['rchar']['max']:.0f}, "
+            f"wchar={os_m['wchar']['max']:.0f}, "
+            f"read_bytes={os_m['read_bytes']['max']:.0f}"
+        )
+
+    lut = gdata.get("sixel_lut", {})
+    if lut and lut.get("total_px", 0) > 0:
+        lines.append(
+            "  Sixel LUT: "
+            f"total_px={lut['total_px']}, bg_hits={lut['bg_hits']}, "
+            f"lut_hits={lut['lut_hits']}, lut_misses={lut['lut_misses']}, "
+            f"hit_rate={lut['hit_rate_pct']:.2f}%"
+        )
+
+    mi_delta = gdata.get("mallinfo2", {}).get("delta", {})
+    if mi_delta:
+        lines.append(
+            "  mallinfo2 delta: "
+            f"arena={mi_delta.get('arena', 0):+.0f}, "
+            f"uordblks={mi_delta.get('uordblks', 0):+.0f}, "
+            f"fordblks={mi_delta.get('fordblks', 0):+.0f}, "
+            f"hblkhd={mi_delta.get('hblkhd', 0):+.0f}"
+        )
+
+    scens = gdata.get("scenarios", {})
+    if scens:
         lines.append(
             f"  {'Scenario':<10} {'N':>5} {'p50(us)':>10} {'p95(us)':>10} {'p99(us)':>10} {'ttfb_p50':>10}"
         )
-        for scen, sdata in doc_data.get("scenarios", {}).items():
+        for scen, sdata in scens.items():
             lat = sdata["latency_us"]
             ttfb = sdata["ttfb_us"]
             lines.append(
@@ -733,16 +1177,44 @@ def format_console_summary(summary: dict[str, Any]) -> str:
                 f"{lat['p50']:10.1f} {lat['p95']:10.1f} {lat['p99']:10.1f} {ttfb['p50']:10.1f}"
             )
 
-    mt_scens = summary.get("multitab", {}).get("scenarios", {})
-    if mt_scens:
-        lines.append("\nMultitab:")
-        lines.append(f"  {'Scenario':<10} {'N':>5} {'p50(us)':>10} {'p95(us)':>10} {'p99(us)':>10}")
-        for scen, sdata in mt_scens.items():
-            lat = sdata["latency_us"]
+    spans = gdata.get("internal_spans", {})
+    if spans:
+        key_order = [
+            "render.frame",
+            "pdf.render_page_slice",
+            "sixel.quantize_lut",
+            "sixel.encode",
+            "sixel.fflush",
+            "pdf.search_text",
+            "pdf.get_toc",
+        ]
+        shown = [k for k in key_order if k in spans]
+        if not shown:
+            shown = sorted(spans.keys())[:7]
+        lines.append(
+            f"  {'Span':<24} {'N':>5} {'p50(us)':>10} {'p95(us)':>10} {'p99(us)':>10} {'max(us)':>10}"
+        )
+        for sp in shown:
+            st = spans[sp]
             lines.append(
-                f"  {scen:<10} {sdata['count']:>5} "
-                f"{lat['p50']:10.1f} {lat['p95']:10.1f} {lat['p99']:10.1f}"
+                f"  {sp:<24} {st['count']:>5} "
+                f"{st['p50']:10.1f} {st['p95']:10.1f} {st['p99']:10.1f} {st['max']:10.1f}"
             )
+
+    return lines
+
+
+def format_console_summary(summary: dict[str, Any]) -> str:
+    lines = ["=== pdf-cli Benchmark Summary ==="]
+    for doc_name, doc_data in summary.get("documents", {}).items():
+        lines.extend(_format_group_console(f"Document: {doc_name}", doc_data))
+
+    if summary.get("multitab"):
+        lines.extend(_format_group_console("Multitab", summary["multitab"]))
+
+    if summary.get("ctrl_c_verify"):
+        lines.extend(_format_group_console("Ctrl+C Verify", summary["ctrl_c_verify"]))
+
     return "\n".join(lines) + "\n"
 
 
@@ -756,20 +1228,26 @@ def analyze_bench_dir(bench_dir: Path, bin_path: Path | None = None) -> dict[str
         os_metrics = json.loads(os_path.read_text(encoding="utf-8"))
 
     app_traces: dict[str, list[dict[str, Any]]] = {}
+    app_traces_by_doc: dict[str, dict[int, list[dict[str, Any]]]] = defaultdict(dict)
     for p in sorted(bench_dir.glob("app_trace_*.jsonl")):
         label = p.stem[len("app_trace_"):]
-        app_traces[label] = load_jsonl(p)
+        recs = load_jsonl(p)
+        app_traces[label] = recs
+        tdoc, trun = parse_app_trace_label(label)
+        app_traces_by_doc[tdoc][trun] = recs
+
+    special_docs = {"multitab", "ctrl_c_verify"}
 
     # Group PTY events by doc
     doc_events: dict[str, list[dict[str, Any]]] = defaultdict(list)
     multitab_events: list[dict[str, Any]] = []
-    ctrlc_events: list[dict[str, Any]] = []
+    ctrl_c_events: list[dict[str, Any]] = []
     for ev in pty_events:
         doc = ev.get("doc", "unknown")
         if doc == "multitab":
             multitab_events.append(ev)
-        elif doc == "ctrlc":
-            ctrlc_events.append(ev)
+        elif doc == "ctrl_c_verify":
+            ctrl_c_events.append(ev)
         else:
             doc_events[doc].append(ev)
 
@@ -779,41 +1257,90 @@ def analyze_bench_dir(bench_dir: Path, bin_path: Path | None = None) -> dict[str
         os_by_doc[r.get("doc", "unknown")].append(r)
 
     documents: dict[str, Any] = {}
-    for doc_name in sorted(set(doc_events) | (set(os_by_doc) - {"multitab", "ctrlc"})):
-        evs = doc_events.get(doc_name, [])
-        runs = os_by_doc.get(doc_name, [])
-        peak_rss = max((r.get("proc_peak", {}).get("vm_rss_kb", 0) for r in runs), default=0)
-        peak_hwm = max((r.get("proc_peak", {}).get("vm_hwm_kb", 0) for r in runs), default=0)
-        peak_pss = max((r.get("proc_peak", {}).get("pss_kb", 0) for r in runs), default=0)
-        utime_stats = compute_stats([r.get("rusage", {}).get("ru_utime_us", 0) for r in runs])
-        stime_stats = compute_stats([r.get("rusage", {}).get("ru_stime_us", 0) for r in runs])
-        documents[doc_name] = {
-            "runs": len(runs) if runs else len({e.get("run_id") for e in evs}),
-            "restore_verified_all": all(r.get("restore_verified", False) for r in runs) if runs else True,
-            "timed_out_count": sum(1 for e in evs if e.get("timed_out")),
-            "peak_rss_kb": float(peak_rss),
-            "peak_hwm_kb": float(peak_hwm),
-            "peak_pss_kb": float(peak_pss),
-            "utime_us": utime_stats,
-            "stime_us": stime_stats,
-            "scenarios": _aggregate_scenarios(evs),
-        }
+    all_doc_names = sorted(
+        (set(doc_events) | set(os_by_doc) | set(app_traces_by_doc)) - special_docs
+    )
+    for doc_name in all_doc_names:
+        documents[doc_name] = _build_group_summary(
+            doc_events.get(doc_name, []),
+            os_by_doc.get(doc_name, []),
+            app_traces_by_doc.get(doc_name, {}),
+        )
+
+    multitab_summary = (
+        _build_group_summary(
+            multitab_events,
+            os_by_doc.get("multitab", []),
+            app_traces_by_doc.get("multitab", {}),
+        )
+        if (multitab_events or os_by_doc.get("multitab") or app_traces_by_doc.get("multitab"))
+        else {}
+    )
+    ctrl_c_summary = (
+        _build_group_summary(
+            ctrl_c_events,
+            os_by_doc.get("ctrl_c_verify", []),
+            app_traces_by_doc.get("ctrl_c_verify", {}),
+        )
+        if (
+            ctrl_c_events
+            or os_by_doc.get("ctrl_c_verify")
+            or app_traces_by_doc.get("ctrl_c_verify")
+        )
+        else {}
+    )
 
     symbolizer = Symbolizer(bin_path)
     cpu_files = sorted(bench_dir.glob("cpu_*.prof"))
     total_cpu_samples, cpu_hotspots = _aggregate_cpu_hotspots(cpu_files, symbolizer)
+    cpu_by_cum = sorted(
+        cpu_hotspots, key=lambda h: (-h["cum_samples"], -h["self_samples"], h["function"])
+    )
 
     heap_files = select_latest_heap_files(bench_dir)
     heap_totals, heap_hotspots = _aggregate_heap_hotspots(heap_files, symbolizer)
+    heap_by_alloc = sorted(
+        heap_hotspots,
+        key=lambda h: (
+            -h["alloc_bytes"],
+            -h["cum_alloc_bytes"],
+            -h["inuse_bytes"],
+            h["function"],
+        ),
+    )
+    heap_by_cum_inuse = sorted(
+        heap_hotspots,
+        key=lambda h: (
+            -h["cum_inuse_bytes"],
+            -h["inuse_bytes"],
+            -h["cum_alloc_bytes"],
+            h["function"],
+        ),
+    )
+    heap_by_cum_alloc = sorted(
+        heap_hotspots,
+        key=lambda h: (
+            -h["cum_alloc_bytes"],
+            -h["alloc_bytes"],
+            -h["cum_inuse_bytes"],
+            h["function"],
+        ),
+    )
 
     summary: dict[str, Any] = {
         "documents": documents,
-        "multitab": {"scenarios": _aggregate_scenarios(multitab_events)} if multitab_events else {},
-        "ctrlc": {"scenarios": _aggregate_scenarios(ctrlc_events)} if ctrlc_events else {},
+        "multitab": multitab_summary,
+        "ctrl_c_verify": ctrl_c_summary,
         "cpu_total_samples": total_cpu_samples,
-        "cpu_hotspots": cpu_hotspots[:50],
+        "cpu_hotspots": cpu_hotspots[:25],
+        "cpu_top25_self": cpu_hotspots[:25],
+        "cpu_top25_cum": cpu_by_cum[:25],
         "heap_totals": heap_totals,
-        "heap_hotspots": heap_hotspots[:50],
+        "heap_hotspots": heap_hotspots[:25],
+        "heap_top25_inuse": heap_hotspots[:25],
+        "heap_top25_alloc": heap_by_alloc[:25],
+        "heap_top25_cum_inuse": heap_by_cum_inuse[:25],
+        "heap_top25_cum_alloc": heap_by_cum_alloc[:25],
     }
 
     (bench_dir / "summary.json").write_text(
@@ -824,10 +1351,10 @@ def analyze_bench_dir(bench_dir: Path, bin_path: Path | None = None) -> dict[str
         json.dumps(trace_obj) + "\n", encoding="utf-8"
     )
     (bench_dir / "cpu_hotspots.txt").write_text(
-        format_cpu_hotspots(cpu_hotspots, total_cpu_samples), encoding="utf-8"
+        format_cpu_hotspots(cpu_hotspots, total_cpu_samples, limit=25), encoding="utf-8"
     )
     (bench_dir / "heap_hotspots.txt").write_text(
-        format_heap_hotspots(heap_hotspots, heap_totals), encoding="utf-8"
+        format_heap_hotspots(heap_hotspots, heap_totals, limit=25), encoding="utf-8"
     )
 
     return summary
