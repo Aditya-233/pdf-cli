@@ -18,17 +18,23 @@ void sixel_free_buffers(void) {
     s_indexed_cap = 0;
 }
 
+#ifdef PDFCLI_TRACE
 typedef struct {
     FILE *fp;
     size_t bytes;
 } sixel_write_ctx_t;
+#endif
 
 static int sixel_write_cb(char *data, int size, void *priv) {
     if (size <= 0) return 0;
+#ifdef PDFCLI_TRACE
     sixel_write_ctx_t *wctx = (sixel_write_ctx_t *)priv;
     size_t written = fwrite(data, 1, (size_t)size, wctx->fp);
     wctx->bytes += written;
     return (int)written;
+#else
+    return (int)fwrite(data, 1, (size_t)size, (FILE *)priv);
+#endif
 }
 
 bool sixel_draw(const fz_pixmap *pix, int col, int row) {
@@ -52,7 +58,12 @@ bool sixel_draw(const fz_pixmap *pix, int col, int row) {
     unsigned char *indexed = nullptr;
     sixel_output_t *out = nullptr;
     sixel_dither_t *dither = nullptr;
+#ifdef PDFCLI_TRACE
     sixel_write_ctx_t wctx = { .fp = stdout, .bytes = 0 };
+    void *write_priv = &wctx;
+#else
+    void *write_priv = stdout;
+#endif
     bool ok = false;
 
     const unsigned char *samples = nullptr;
@@ -63,7 +74,10 @@ bool sixel_draw(const fz_pixmap *pix, int col, int row) {
         size_t needed = total_px * comp;
         if (needed > s_cbuf_cap) {
             unsigned char *nb = (unsigned char *)realloc(s_cbuf, needed);
-            if (!nb) goto cleanup;
+            if (!nb) {
+                TRACE_SPAN_END(t_conv, "sixel", "sixel.convert_rgb", "\"comp\":%zu", comp);
+                goto cleanup;
+            }
             s_cbuf = nb;
             s_cbuf_cap = needed;
         }
@@ -100,7 +114,7 @@ bool sixel_draw(const fz_pixmap *pix, int col, int row) {
     TRACE_SPAN_END(t_conv, "sixel", "sixel.convert_rgb", "\"comp\":%zu", comp);
 
     TRACE_SPAN_BEGIN(t_dither);
-    if (!SIXEL_SUCCEEDED(sixel_output_new(&out, sixel_write_cb, &wctx, nullptr)) ||
+    if (!SIXEL_SUCCEEDED(sixel_output_new(&out, sixel_write_cb, write_priv, nullptr)) ||
         !SIXEL_SUCCEEDED(sixel_dither_new(&dither, 256, nullptr)) ||
         !SIXEL_SUCCEEDED(sixel_dither_initialize(dither, (unsigned char *)samples, pix->w, pix->h, fmt, SIXEL_LARGE_AUTO, SIXEL_REP_AUTO, SIXEL_QUALITY_LOW))) {
         TRACE_SPAN_END(t_dither, "sixel", "sixel.dither_init", "\"colors\":%d", 0);
