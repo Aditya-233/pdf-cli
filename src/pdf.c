@@ -352,6 +352,9 @@ void pdf_free_toc(toc_item_t *items, size_t count) {
     fz_var(cap);
     fz_var(cnt);
     fz_var(pg);
+#ifdef PDFCLI_TRACE
+    fz_var(pages_scanned);
+#endif
 
     fz_try(p->ctx) {
         for (int pg_idx = 0; pg_idx < p->page_count && cnt < MAX_SEARCH_HITS; pg_idx++) {
