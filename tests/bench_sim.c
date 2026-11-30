@@ -619,16 +619,15 @@ static void finish_child(pid_t pid, int master_fd, run_os_metrics_t *om) {
     }
 }
 
-static bool run_single_pdf(const bench_cfg_t *cfg, int run_id, const char *pdf_path,
+static bool run_single_pdf(const bench_cfg_t *cfg, int run_id, const char *pdf_path, const char *doc,
                            FILE *pty_log, run_os_metrics_t *om) {
-    const char *doc = base_name_of(pdf_path);
     memset(om, 0, sizeof(*om));
     om->run_id = run_id;
-    snprintf(om->doc, sizeof(om->doc), "%s", doc);
+    snprintf(om->doc, sizeof(om->doc), "%.255s", doc);
 
     char trace_path[PATH_MAX] = {0};
     if (!cfg->no_trace) {
-        snprintf(trace_path, sizeof(trace_path), "%s/app_trace_%s_run%d.jsonl", cfg->out_dir, doc, run_id);
+        snprintf(trace_path, sizeof(trace_path), "%.3800s/app_trace_%.255s_run%d.jsonl", cfg->out_dir, doc, run_id);
     }
 
     struct winsize ws = { .ws_row = 48, .ws_col = 160, .ws_xpixel = 1440, .ws_ypixel = 900 };
@@ -761,6 +760,7 @@ static bool run_single_pdf(const bench_cfg_t *cfg, int run_id, const char *pdf_p
     struct winsize ws_small = { .ws_row = 24, .ws_col = 80, .ws_xpixel = 720, .ws_ypixel = 432 };
     event_metrics_t r1 = {0};
     st.recent_len = 0;
+    st.recent[0] = '\0';
     r1.ts_start_us = now_us();
     (void)ioctl(master, TIOCSWINSZ, &ws_small);
     wait_for_sync(&st, &r1, 1, 200, true);
@@ -769,6 +769,8 @@ static bool run_single_pdf(const bench_cfg_t *cfg, int run_id, const char *pdf_p
     if (!quick) {
         struct winsize ws_large = { .ws_row = 60, .ws_col = 200, .ws_xpixel = 1800, .ws_ypixel = 1080 };
         event_metrics_t r2 = {0};
+        st.recent_len = 0;
+        st.recent[0] = '\0';
         r2.ts_start_us = now_us();
         (void)ioctl(master, TIOCSWINSZ, &ws_large);
         wait_for_sync(&st, &r2, 1, 200, true);
@@ -776,6 +778,8 @@ static bool run_single_pdf(const bench_cfg_t *cfg, int run_id, const char *pdf_p
 
         struct winsize ws_med = { .ws_row = 36, .ws_col = 120, .ws_xpixel = 1080, .ws_ypixel = 648 };
         event_metrics_t r3 = {0};
+        st.recent_len = 0;
+        st.recent[0] = '\0';
         r3.ts_start_us = now_us();
         (void)ioctl(master, TIOCSWINSZ, &ws_med);
         wait_for_sync(&st, &r3, 1, 200, true);
@@ -786,15 +790,23 @@ static bool run_single_pdf(const bench_cfg_t *cfg, int run_id, const char *pdf_p
     run_cstr_sync(&st, pty_log, run_id, doc, "S12", "resize_prompt_open", "g", 0, 120);
     struct winsize ws_mid = { .ws_row = 30, .ws_col = 100, .ws_xpixel = 900, .ws_ypixel = 540 };
     event_metrics_t r_mid = {0};
+    st.recent_len = 0;
+    st.recent[0] = '\0';
     r_mid.ts_start_us = now_us();
     (void)ioctl(master, TIOCSWINSZ, &ws_mid);
     drain_quiet(&st, &r_mid, 30, 150);
+    stream_flush_pending_esc(&st, &r_mid);
     r_mid.ts_end_us = now_us();
+    if (r_mid.ts_first_byte_us > 0) {
+        r_mid.ttfb_us = r_mid.ts_first_byte_us - r_mid.ts_start_us;
+    }
     r_mid.latency_us = r_mid.ts_end_us - r_mid.ts_start_us;
     emit_pty_event(pty_log, run_id, doc, "S12", "resize_mid_prompt", &r_mid);
     run_cstr_sync(&st, pty_log, run_id, doc, "S12", "resize_prompt_esc", "\033", 1, 5000);
 
     event_metrics_t r_back = {0};
+    st.recent_len = 0;
+    st.recent[0] = '\0';
     r_back.ts_start_us = now_us();
     (void)ioctl(master, TIOCSWINSZ, &ws);
     wait_for_sync(&st, &r_back, 1, 200, true);
@@ -802,15 +814,22 @@ static bool run_single_pdf(const bench_cfg_t *cfg, int run_id, const char *pdf_p
 
     // S13: Rapid Held-Key Burst
     int burst_n = quick ? 15 : 50;
+    int s13_drain_max_ms = burst_n * 600;
+    if (s13_drain_max_ms < 30000) s13_drain_max_ms = 30000;
     event_metrics_t s13 = {0};
     st.recent_len = 0;
+    st.recent[0] = '\0';
     s13.ts_start_us = now_us();
     for (int i = 0; i < burst_n; i++) {
         (void)write_all(master, "j", 1);
     }
     wait_for_sync(&st, &s13, 1, 10000, false);
-    drain_quiet(&st, &s13, 250, 3000);
+    drain_quiet(&st, &s13, 300, s13_drain_max_ms);
+    stream_flush_pending_esc(&st, &s13);
     s13.ts_end_us = now_us();
+    if (s13.ts_first_byte_us > 0) {
+        s13.ttfb_us = s13.ts_first_byte_us - s13.ts_start_us;
+    }
     s13.latency_us = s13.ts_end_us - s13.ts_start_us;
     emit_pty_event(pty_log, run_id, doc, "S13", "rapid_j_burst", &s13);
 
@@ -923,7 +942,7 @@ static bool run_ctrl_c_verify(const bench_cfg_t *cfg, int run_id, FILE *pty_log,
 
     char trace_path[PATH_MAX] = {0};
     if (!cfg->no_trace) {
-        snprintf(trace_path, sizeof(trace_path), "%s/app_trace_ctrlc_run%d.jsonl", cfg->out_dir, run_id);
+        snprintf(trace_path, sizeof(trace_path), "%s/app_trace_%s_run%d.jsonl", cfg->out_dir, doc, run_id);
     }
 
     struct winsize ws = { .ws_row = 48, .ws_col = 160, .ws_xpixel = 1440, .ws_ypixel = 900 };
@@ -1099,13 +1118,29 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    char doc_names[64][256];
+    for (int p = 0; p < cfg.pdf_count; p++) {
+        const char *base = base_name_of(cfg.pdfs[p]);
+        int dup_count = 0;
+        for (int q = 0; q < cfg.pdf_count; q++) {
+            if (strcmp(base, base_name_of(cfg.pdfs[q])) == 0) {
+                dup_count++;
+            }
+        }
+        if (dup_count > 1 || strcmp(base, "multitab") == 0 || strcmp(base, "ctrl_c_verify") == 0) {
+            snprintf(doc_names[p], sizeof(doc_names[p]), "%d_%.240s", p, base);
+        } else {
+            snprintf(doc_names[p], sizeof(doc_names[p]), "%.255s", base);
+        }
+    }
+
     int os_count = 0;
     bool all_ok = true;
 
     if (!cfg.multitab_only) {
         for (int p = 0; p < cfg.pdf_count; p++) {
             for (int r = 1; r <= cfg.runs; r++) {
-                if (!run_single_pdf(&cfg, r, cfg.pdfs[p], pty_log, &os_runs[os_count++])) {
+                if (!run_single_pdf(&cfg, r, cfg.pdfs[p], doc_names[p], pty_log, &os_runs[os_count++])) {
                     all_ok = false;
                 }
             }

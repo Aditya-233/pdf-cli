@@ -154,7 +154,8 @@ do_lint() {
     local lint_dir="$BUILD_DIR/lint"
     mkdir -p "$lint_dir"
     $CC "${BASE_CFLAGS[@]}" -fanalyzer "${INCLUDES[@]}" -c "${SRCS[@]}" tests/test_pdfcli.c tests/test_simulation.c tests/bench_sim.c
-    $CC "${BASE_CFLAGS[@]}" -DPDFCLI_TRACE -fanalyzer "${INCLUDES[@]}" -c tests/test_trace.c
+    rm -f *.o
+    $CC "${BASE_CFLAGS[@]}" -DPDFCLI_TRACE -fanalyzer "${INCLUDES[@]}" -c "${SRCS[@]}" tests/test_trace.c
     mv *.o "$lint_dir/" 2>/dev/null || true
     echo "===> GCC check passed with 0 errors and 0 warnings!"
 
@@ -272,7 +273,7 @@ page_ids = []
 for p in range(1, num_pages + 1):
     lines = ["BT /F1 18 Tf 72 740 Td", f"(Synthetic Stress Page {p}) Tj", "0 -24 Td /F1 11 Tf"]
     for line_idx in range(1, 35):
-        lines.append(f"(Line {line_idx:02d}: pdf-cli benchmark stress text payload for rendering and search) Tj 0 -16 Td")
+        lines.append(f"(Line {line_idx:02d}: the pdf-cli benchmark stress text payload for the rendering and search) Tj 0 -16 Td")
     lines.append("ET")
     lines.append("q 0.2 0.4 0.8 RG 2 w 72 100 468 40 re S Q")
     stream_data = "\n".join(lines).encode("ascii")
@@ -283,8 +284,19 @@ for p in range(1, num_pages + 1):
     )
     page_ids.append(page_id)
 
+outlines_id = add_obj("")
+o1_id = add_obj("")
+o2_id = add_obj("")
+o3_id = add_obj("")
+o4_id = add_obj("")
+objects[outlines_id - 1] = f"<< /Type /Outlines /First {o1_id} 0 R /Last {o4_id} 0 R /Count 4 >>"
+objects[o1_id - 1] = f"<< /Title (Chapter 1: Overview) /Parent {outlines_id} 0 R /Next {o2_id} 0 R /Dest [{page_ids[0]} 0 R /Fit] >>"
+objects[o2_id - 1] = f"<< /Title (Chapter 2: Stress Payload) /Parent {outlines_id} 0 R /Prev {o1_id} 0 R /Next {o3_id} 0 R /Dest [{page_ids[4]} 0 R /Fit] >>"
+objects[o3_id - 1] = f"<< /Title (Chapter 3: Mid Section) /Parent {outlines_id} 0 R /Prev {o2_id} 0 R /Next {o4_id} 0 R /Dest [{page_ids[9]} 0 R /Fit] >>"
+objects[o4_id - 1] = f"<< /Title (Chapter 4: Conclusion) /Parent {outlines_id} 0 R /Prev {o3_id} 0 R /Dest [{page_ids[14]} 0 R /Fit] >>"
+
 kids = " ".join(f"{pid} 0 R" for pid in page_ids)
-objects[catalog_id - 1] = f"<< /Type /Catalog /Pages {pages_id} 0 R >>"
+objects[catalog_id - 1] = f"<< /Type /Catalog /Pages {pages_id} 0 R /Outlines {outlines_id} 0 R >>"
 objects[pages_id - 1] = f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>"
 
 buf = bytearray(b"%PDF-1.4\n")
@@ -315,6 +327,13 @@ do_bench() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --quick) mode="quick"; shift ;;
+            --mode)
+                if [[ $# -lt 2 ]]; then echo "Error: --mode requires full or quick" >&2; exit 1; fi
+                if [[ "$2" != "full" && "$2" != "quick" ]]; then
+                    echo "Error: --mode must be 'full' or 'quick' (got '$2')" >&2
+                    exit 1
+                fi
+                mode="$2"; shift 2 ;;
             --runs)
                 if [[ $# -lt 2 ]]; then echo "Error: --runs requires a number" >&2; exit 1; fi
                 runs="$2"; shift 2 ;;
@@ -322,11 +341,11 @@ do_bench() {
             --no-profile) profile=0; shift ;;
             --save-baseline) save_baseline=1; shift ;;
             --compare)
-                if [[ $# -lt 2 ]]; then echo "Error: --compare requires a file" >&2; exit 1; fi
+                if [[ $# -lt 2 || -z "$2" ]]; then echo "Error: --compare requires a file" >&2; exit 1; fi
                 compare_file="$2"; shift 2 ;;
             --) shift; pdfs+=("$@"); break ;;
             -h|--help)
-                echo "Usage: $0 bench [--quick] [--runs N] [--profile|--no-profile] [--save-baseline] [--compare <file>] [--] [pdf1 pdf2 ...]"
+                echo "Usage: $0 bench [--quick] [--mode full|quick] [--runs N] [--profile|--no-profile] [--save-baseline] [--compare <file>] [--] [pdf1 pdf2 ...]"
                 return 0 ;;
             -*)
                 echo "Unknown bench option: $1" >&2
@@ -344,9 +363,19 @@ do_bench() {
         fi
     fi
 
+    if [[ ! "$runs" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Error: --runs must be a positive integer (got '$runs')" >&2
+        exit 1
+    fi
+
+    if [[ -n "$compare_file" && ! -f "$compare_file" ]]; then
+        echo "Error: --compare file not found: $compare_file" >&2
+        exit 1
+    fi
+
     echo "===> Building unstripped benchmark binary (pdf-cli-bench)..."
     local bench_obj_dir="$BUILD_DIR/bench_obj"
-    local BENCH_CFLAGS=("$STD_FLAG" -O2 -g -fno-omit-frame-pointer $ARCH_FLAGS "${WARN_FLAGS[@]}" -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -DPDFCLI_TRACE)
+    local BENCH_CFLAGS=("$STD_FLAG" -O2 -g -fno-omit-frame-pointer $ARCH_FLAGS "${WARN_FLAGS[@]}" -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -DPDFCLI_TRACE -ffunction-sections -fdata-sections)
     mkdir -p "$bench_obj_dir"
     local config_str="$CC ${BENCH_CFLAGS[*]}"
     if [[ ! -f "$bench_obj_dir/.config_hash" || "$(cat "$bench_obj_dir/.config_hash")" != "$config_str" ]]; then
@@ -415,23 +444,51 @@ do_bench() {
     echo "===> [Pass 1/3] Running clean PTY benchmark (mode=$mode, runs=$runs)..."
     "$bench_sim_bin" --bin "$bench_bin_abs" --out-dir "$out_dir_abs" --runs "$runs" --mode "$mode" "${pdfs[@]}"
 
+    local doc_names=()
+    for idx in "${!pdfs[@]}"; do
+        local base
+        base="$(basename "${pdfs[$idx]}")"
+        local dup_count=0
+        for other in "${pdfs[@]}"; do
+            if [[ "$(basename "$other")" == "$base" ]]; then
+                dup_count=$((dup_count + 1))
+            fi
+        done
+        if [[ "$dup_count" -gt 1 || "$base" == "multitab" || "$base" == "ctrl_c_verify" ]]; then
+            doc_names+=("${idx}_${base}")
+        else
+            doc_names+=("$base")
+        fi
+    done
+
     if [[ "$profile" -eq 1 ]]; then
         if [[ -f /usr/lib/libprofiler.so ]]; then
             echo "===> [Pass 2/3] Running CPU profiling (gperftools libprofiler)..."
-            for pdf in "${pdfs[@]}"; do
-                local doc
-                doc="$(basename "$pdf")"
+            for idx in "${!pdfs[@]}"; do
+                local pdf="${pdfs[$idx]}"
+                local doc="${doc_names[$idx]}"
                 local cpu_marker="$out_dir_abs/prof_tmp/cpu_${doc}.done"
                 local cpu_wrap="$out_dir_abs/prof_tmp/cpu_wrap.sh"
+                local q_marker q_pdf q_prof q_bin
+                printf -v q_marker '%q' "$cpu_marker"
+                printf -v q_pdf '%q' "$pdf"
+                printf -v q_prof '%q' "$out_dir_abs/cpu_${doc}.prof"
+                printf -v q_bin '%q' "$bench_bin_abs"
                 rm -f "$cpu_marker"
-                cat << EOF > "$cpu_wrap"
-#!/usr/bin/env bash
-if [[ ! -f "$cpu_marker" && \$# -eq 1 && "\$1" == "$pdf" ]]; then
-    : > "$cpu_marker"
-    exec env LD_PRELOAD=/usr/lib/libprofiler.so CPUPROFILE="$out_dir_abs/cpu_${doc}.prof" "$bench_bin_abs" "\$@"
+                {
+                    printf '#!/usr/bin/env bash\n'
+                    printf 'MARKER=%s\n' "$q_marker"
+                    printf 'TARGET_PDF=%s\n' "$q_pdf"
+                    printf 'PROF_PATH=%s\n' "$q_prof"
+                    printf 'TARGET_BIN=%s\n' "$q_bin"
+                    cat << 'EOF'
+if [[ ! -f "$MARKER" && $# -eq 1 && "$1" == "$TARGET_PDF" ]]; then
+    : > "$MARKER"
+    exec env LD_PRELOAD=/usr/lib/libprofiler.so CPUPROFILE="$PROF_PATH" CPUPROFILE_FREQUENCY=1000 "$TARGET_BIN" "$@"
 fi
-exec "$bench_bin_abs" "\$@"
+exec "$TARGET_BIN" "$@"
 EOF
+                } > "$cpu_wrap"
                 chmod +x "$cpu_wrap"
                 "$bench_sim_bin" --bin "$cpu_wrap" --out-dir "$out_dir_abs/prof_tmp" --runs 1 --mode quick --single-only --no-trace "$pdf"
             done
@@ -442,20 +499,33 @@ EOF
         if [[ -f /usr/lib/libtcmalloc_and_profiler.so ]]; then
             echo "===> [Pass 3/3] Running Heap profiling (gperftools libtcmalloc_and_profiler)..."
             : > "$out_dir_abs/heap_stderr.log"
-            for pdf in "${pdfs[@]}"; do
-                local doc
-                doc="$(basename "$pdf")"
+            for idx in "${!pdfs[@]}"; do
+                local pdf="${pdfs[$idx]}"
+                local doc="${doc_names[$idx]}"
                 local heap_marker="$out_dir_abs/prof_tmp/heap_${doc}.done"
                 local heap_wrap="$out_dir_abs/prof_tmp/heap_wrap.sh"
+                local q_marker q_pdf q_heap q_bin q_log
+                printf -v q_marker '%q' "$heap_marker"
+                printf -v q_pdf '%q' "$pdf"
+                printf -v q_heap '%q' "$out_dir_abs/heap_${doc}"
+                printf -v q_bin '%q' "$bench_bin_abs"
+                printf -v q_log '%q' "$out_dir_abs/heap_stderr.log"
                 rm -f "$heap_marker"
-                cat << EOF > "$heap_wrap"
-#!/usr/bin/env bash
-if [[ ! -f "$heap_marker" && \$# -eq 1 && "\$1" == "$pdf" ]]; then
-    : > "$heap_marker"
-    exec env LD_PRELOAD=/usr/lib/libtcmalloc_and_profiler.so HEAPPROFILE="$out_dir_abs/heap_${doc}" "$bench_bin_abs" "\$@" 2>> "$out_dir_abs/heap_stderr.log"
+                {
+                    printf '#!/usr/bin/env bash\n'
+                    printf 'MARKER=%s\n' "$q_marker"
+                    printf 'TARGET_PDF=%s\n' "$q_pdf"
+                    printf 'HEAP_PATH=%s\n' "$q_heap"
+                    printf 'TARGET_BIN=%s\n' "$q_bin"
+                    printf 'LOG_PATH=%s\n' "$q_log"
+                    cat << 'EOF'
+if [[ ! -f "$MARKER" && $# -eq 1 && "$1" == "$TARGET_PDF" ]]; then
+    : > "$MARKER"
+    exec env LD_PRELOAD=/usr/lib/libtcmalloc_and_profiler.so HEAPPROFILE="$HEAP_PATH" "$TARGET_BIN" "$@" 2>> "$LOG_PATH"
 fi
-exec "$bench_bin_abs" "\$@"
+exec "$TARGET_BIN" "$@"
 EOF
+                } > "$heap_wrap"
                 chmod +x "$heap_wrap"
                 "$bench_sim_bin" --bin "$heap_wrap" --out-dir "$out_dir_abs/prof_tmp" --runs 1 --mode quick --single-only --no-trace "$pdf"
             done
