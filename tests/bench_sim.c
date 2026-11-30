@@ -32,6 +32,7 @@ typedef struct {
     int runs;
     bench_mode_t mode;
     bool multitab_only;
+    bool single_only;
     bool no_trace;
     const char **pdfs;
     int pdf_count;
@@ -405,6 +406,66 @@ static event_metrics_t run_key_sync(pty_stream_t *st, FILE *log_f, int run_id, c
     return ev;
 }
 
+static event_metrics_t run_key_exit(pty_stream_t *st, FILE *log_f, int run_id, const char *doc,
+                                    const char *scenario, const char *action,
+                                    const char *seq, size_t seq_len, int timeout_ms) {
+    event_metrics_t ev = {0};
+    st->recent_len = 0;
+    st->recent[0] = '\0';
+    ev.ts_start_us = now_us();
+    (void)write_all(st->master_fd, seq, seq_len);
+
+    uint64_t timeout_us = (uint64_t)(timeout_ms > 0 ? timeout_ms : 0) * UINT64_C(1000);
+    uint64_t deadline = ev.ts_start_us + timeout_us;
+    unsigned char buf[65536];
+    bool eof = false;
+
+    while (!eof) {
+        uint64_t now = now_us();
+        if (now >= deadline) {
+            ev.timed_out = true;
+            break;
+        }
+        int rem_ms = (int)((deadline - now) / 1000ULL);
+        if (rem_ms < 1) rem_ms = 1;
+        if (rem_ms > 50) rem_ms = 50;
+
+        struct pollfd pfd = { .fd = st->master_fd, .events = POLLIN, .revents = 0 };
+        int ret = poll(&pfd, 1, rem_ms);
+        if (ret < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (ret == 0) continue;
+        if (pfd.revents & POLLIN) {
+            ssize_t n = read(st->master_fd, buf, sizeof(buf));
+            if (n <= 0) {
+                eof = true;
+                break;
+            }
+            uint64_t rx_ts = now_us();
+            for (ssize_t i = 0; i < n; i++) {
+                stream_feed_byte(st, buf[i], rx_ts, &ev);
+            }
+        } else if (pfd.revents & (POLLHUP | POLLERR)) {
+            eof = true;
+            break;
+        }
+    }
+
+    stream_flush_pending_esc(st, &ev);
+    ev.ts_end_us = now_us();
+    if (ev.ts_first_byte_us > 0) {
+        ev.ttfb_us = ev.ts_first_byte_us - ev.ts_start_us;
+    }
+    ev.latency_us = ev.ts_end_us - ev.ts_start_us;
+    if (strstr(st->recent, "\033[?1049l") != nullptr && strstr(st->recent, "\033]111\007") != nullptr) {
+        ev.saw_restore = true;
+    }
+    emit_pty_event(log_f, run_id, doc, scenario, action, &ev);
+    return ev;
+}
+
 static event_metrics_t run_cstr_sync(pty_stream_t *st, FILE *log_f, int run_id, const char *doc,
                                      const char *scenario, const char *action,
                                      const char *seq, int expected_syncs, int timeout_ms) {
@@ -756,10 +817,13 @@ static bool run_single_pdf(const bench_cfg_t *cfg, int run_id, const char *pdf_p
     sample_proc(pid, "before_S14", om);
 
     // S14: Clean Shutdown ('q')
-    event_metrics_t s14 = run_key_sync(&st, pty_log, run_id, doc, "S14", "quit_q", "q", 1, 999, 5000, true);
+    event_metrics_t s14 = run_key_exit(&st, pty_log, run_id, doc, "S14", "quit_q", "q", 1, 5000);
     om->restore_verified = s14.saw_restore;
+    if (s14.timed_out) {
+        (void)kill(pid, SIGTERM);
+    }
     finish_child(pid, master, om);
-    return om->exit_code == 0;
+    return om->exit_code == 0 && !s14.timed_out;
 }
 
 static bool run_multitab(const bench_cfg_t *cfg, int run_id, FILE *pty_log, run_os_metrics_t *om) {
@@ -842,10 +906,13 @@ static bool run_multitab(const bench_cfg_t *cfg, int run_id, FILE *pty_log, run_
         snprintf(act, sizeof(act), "ctrl_w_%d", i + 1);
         run_cstr_sync(&st, pty_log, run_id, doc, "S11", act, "\x17", 1, 5000);
     }
-    event_metrics_t last_w = run_key_sync(&st, pty_log, run_id, doc, "S11", "ctrl_w_exit", "\x17", 1, 999, 5000, true);
+    event_metrics_t last_w = run_key_exit(&st, pty_log, run_id, doc, "S11", "ctrl_w_exit", "\x17", 1, 5000);
     om->restore_verified = last_w.saw_restore;
+    if (last_w.timed_out) {
+        (void)kill(pid, SIGTERM);
+    }
     finish_child(pid, master, om);
-    return om->exit_code == 0;
+    return om->exit_code == 0 && !last_w.timed_out;
 }
 
 static bool run_ctrl_c_verify(const bench_cfg_t *cfg, int run_id, FILE *pty_log, run_os_metrics_t *om) {
@@ -874,10 +941,13 @@ static bool run_ctrl_c_verify(const bench_cfg_t *cfg, int run_id, FILE *pty_log,
     emit_pty_event(pty_log, run_id, doc, "S14", "ctrl_c_startup", &s01);
     sample_proc(pid, "before_ctrl_c", om);
 
-    event_metrics_t s14 = run_key_sync(&st, pty_log, run_id, doc, "S14", "quit_ctrl_c", "\x03", 1, 999, 5000, true);
+    event_metrics_t s14 = run_key_exit(&st, pty_log, run_id, doc, "S14", "quit_ctrl_c", "\x03", 1, 5000);
     om->restore_verified = s14.saw_restore;
+    if (s14.timed_out) {
+        (void)kill(pid, SIGTERM);
+    }
     finish_child(pid, master, om);
-    return om->exit_code == 0;
+    return om->exit_code == 0 && !s14.timed_out;
 }
 
 static void write_os_metrics_json(const char *path, const run_os_metrics_t *runs, int count) {
@@ -944,7 +1014,7 @@ static void write_os_metrics_json(const char *path, const run_os_metrics_t *runs
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
-            "Usage: %s [--bin <path>] [--out-dir <dir>] [--runs <N>] [--mode full|quick] [--multitab-only] [--no-trace] <pdf1> [pdf2 ...]\n",
+            "Usage: %s [--bin <path>] [--out-dir <dir>] [--runs <N>] [--mode full|quick] [--multitab-only] [--single-only] [--no-trace] <pdf1> [pdf2 ...]\n",
             prog);
 }
 
@@ -955,6 +1025,7 @@ int main(int argc, char **argv) {
         .runs = 3,
         .mode = MODE_FULL,
         .multitab_only = false,
+        .single_only = false,
         .no_trace = false,
         .pdfs = nullptr,
         .pdf_count = 0
@@ -984,6 +1055,8 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[i], "--multitab-only") == 0) {
             cfg.multitab_only = true;
+        } else if (strcmp(argv[i], "--single-only") == 0) {
+            cfg.single_only = true;
         } else if (strcmp(argv[i], "--no-trace") == 0) {
             cfg.no_trace = true;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -1039,14 +1112,16 @@ int main(int argc, char **argv) {
         }
     }
 
-    for (int r = 1; r <= cfg.runs; r++) {
-        if (!run_multitab(&cfg, r, pty_log, &os_runs[os_count++])) {
+    if (!cfg.single_only) {
+        for (int r = 1; r <= cfg.runs; r++) {
+            if (!run_multitab(&cfg, r, pty_log, &os_runs[os_count++])) {
+                all_ok = false;
+            }
+        }
+
+        if (!run_ctrl_c_verify(&cfg, 1, pty_log, &os_runs[os_count++])) {
             all_ok = false;
         }
-    }
-
-    if (!run_ctrl_c_verify(&cfg, 1, pty_log, &os_runs[os_count++])) {
-        all_ok = false;
     }
 
     fclose(pty_log);

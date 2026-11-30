@@ -421,16 +421,19 @@ do_bench() {
             for pdf in "${pdfs[@]}"; do
                 local doc
                 doc="$(basename "$pdf")"
+                local cpu_marker="$out_dir_abs/prof_tmp/cpu_${doc}.done"
                 local cpu_wrap="$out_dir_abs/prof_tmp/cpu_wrap.sh"
+                rm -f "$cpu_marker"
                 cat << EOF > "$cpu_wrap"
 #!/usr/bin/env bash
-if [[ \$# -eq 1 && "\$1" == "$pdf" ]]; then
+if [[ ! -f "$cpu_marker" && \$# -eq 1 && "\$1" == "$pdf" ]]; then
+    : > "$cpu_marker"
     exec env LD_PRELOAD=/usr/lib/libprofiler.so CPUPROFILE="$out_dir_abs/cpu_${doc}.prof" "$bench_bin_abs" "\$@"
 fi
 exec "$bench_bin_abs" "\$@"
 EOF
                 chmod +x "$cpu_wrap"
-                "$bench_sim_bin" --bin "$cpu_wrap" --out-dir "$out_dir_abs/prof_tmp" --runs 1 --mode quick --no-trace "$pdf"
+                "$bench_sim_bin" --bin "$cpu_wrap" --out-dir "$out_dir_abs/prof_tmp" --runs 1 --mode quick --single-only --no-trace "$pdf"
             done
         else
             echo "Notice: /usr/lib/libprofiler.so not found, skipping CPU profiling."
@@ -442,16 +445,19 @@ EOF
             for pdf in "${pdfs[@]}"; do
                 local doc
                 doc="$(basename "$pdf")"
+                local heap_marker="$out_dir_abs/prof_tmp/heap_${doc}.done"
                 local heap_wrap="$out_dir_abs/prof_tmp/heap_wrap.sh"
+                rm -f "$heap_marker"
                 cat << EOF > "$heap_wrap"
 #!/usr/bin/env bash
-if [[ \$# -eq 1 && "\$1" == "$pdf" ]]; then
+if [[ ! -f "$heap_marker" && \$# -eq 1 && "\$1" == "$pdf" ]]; then
+    : > "$heap_marker"
     exec env LD_PRELOAD=/usr/lib/libtcmalloc_and_profiler.so HEAPPROFILE="$out_dir_abs/heap_${doc}" "$bench_bin_abs" "\$@" 2>> "$out_dir_abs/heap_stderr.log"
 fi
 exec "$bench_bin_abs" "\$@"
 EOF
                 chmod +x "$heap_wrap"
-                "$bench_sim_bin" --bin "$heap_wrap" --out-dir "$out_dir_abs/prof_tmp" --runs 1 --mode quick --no-trace "$pdf"
+                "$bench_sim_bin" --bin "$heap_wrap" --out-dir "$out_dir_abs/prof_tmp" --runs 1 --mode quick --single-only --no-trace "$pdf"
             done
         else
             echo "Notice: /usr/lib/libtcmalloc_and_profiler.so not found, skipping Heap profiling."
