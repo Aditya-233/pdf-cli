@@ -748,7 +748,7 @@ static bool run_single_pdf(const bench_cfg_t *cfg, int run_id, const char *pdf_p
         (void)write_all(master, "j", 1);
     }
     wait_for_sync(&st, &s13, 1, 10000, false);
-    drain_quiet(&st, &s13, 60, 2000);
+    drain_quiet(&st, &s13, 250, 3000);
     s13.ts_end_us = now_us();
     s13.latency_us = s13.ts_end_us - s13.ts_start_us;
     emit_pty_event(pty_log, run_id, doc, "S13", "rapid_j_burst", &s13);
@@ -756,7 +756,7 @@ static bool run_single_pdf(const bench_cfg_t *cfg, int run_id, const char *pdf_p
     sample_proc(pid, "before_S14", om);
 
     // S14: Clean Shutdown ('q')
-    event_metrics_t s14 = run_key_sync(&st, pty_log, run_id, doc, "S14", "quit_q", "q", 1, 1, 5000, true);
+    event_metrics_t s14 = run_key_sync(&st, pty_log, run_id, doc, "S14", "quit_q", "q", 1, 999, 5000, true);
     om->restore_verified = s14.saw_restore;
     finish_child(pid, master, om);
     return om->exit_code == 0;
@@ -842,7 +842,7 @@ static bool run_multitab(const bench_cfg_t *cfg, int run_id, FILE *pty_log, run_
         snprintf(act, sizeof(act), "ctrl_w_%d", i + 1);
         run_cstr_sync(&st, pty_log, run_id, doc, "S11", act, "\x17", 1, 5000);
     }
-    event_metrics_t last_w = run_key_sync(&st, pty_log, run_id, doc, "S11", "ctrl_w_exit", "\x17", 1, 1, 5000, true);
+    event_metrics_t last_w = run_key_sync(&st, pty_log, run_id, doc, "S11", "ctrl_w_exit", "\x17", 1, 999, 5000, true);
     om->restore_verified = last_w.saw_restore;
     finish_child(pid, master, om);
     return om->exit_code == 0;
@@ -874,7 +874,7 @@ static bool run_ctrl_c_verify(const bench_cfg_t *cfg, int run_id, FILE *pty_log,
     emit_pty_event(pty_log, run_id, doc, "S14", "ctrl_c_startup", &s01);
     sample_proc(pid, "before_ctrl_c", om);
 
-    event_metrics_t s14 = run_key_sync(&st, pty_log, run_id, doc, "S14", "quit_ctrl_c", "\x03", 1, 1, 5000, true);
+    event_metrics_t s14 = run_key_sync(&st, pty_log, run_id, doc, "S14", "quit_ctrl_c", "\x03", 1, 999, 5000, true);
     om->restore_verified = s14.saw_restore;
     finish_child(pid, master, om);
     return om->exit_code == 0;

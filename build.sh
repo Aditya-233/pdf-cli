@@ -153,7 +153,8 @@ do_lint() {
     echo "===================================================="
     local lint_dir="$BUILD_DIR/lint"
     mkdir -p "$lint_dir"
-    $CC "${BASE_CFLAGS[@]}" -fanalyzer "${INCLUDES[@]}" -c "${SRCS[@]}" tests/test_pdfcli.c tests/test_simulation.c
+    $CC "${BASE_CFLAGS[@]}" -fanalyzer "${INCLUDES[@]}" -c "${SRCS[@]}" tests/test_pdfcli.c tests/test_simulation.c tests/bench_sim.c
+    $CC "${BASE_CFLAGS[@]}" -DPDFCLI_TRACE -fanalyzer "${INCLUDES[@]}" -c tests/test_trace.c
     mv *.o "$lint_dir/" 2>/dev/null || true
     echo "===> GCC check passed with 0 errors and 0 warnings!"
 
@@ -173,10 +174,12 @@ do_lint() {
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c src/mupdf_opt.c", "file": "src/mupdf_opt.c" },
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c src/trace.c", "file": "src/trace.c" },
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c tests/test_pdfcli.c", "file": "tests/test_pdfcli.c" },
-  { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c tests/test_simulation.c", "file": "tests/test_simulation.c" }
+  { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c tests/test_simulation.c", "file": "tests/test_simulation.c" },
+  { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c tests/bench_sim.c", "file": "tests/bench_sim.c" },
+  { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic -DPDFCLI_TRACE ${INCLUDES[*]} -c tests/test_trace.c", "file": "tests/test_trace.c" }
 ]
 EOF
-        for f in "${SRCS[@]}" tests/test_pdfcli.c tests/test_simulation.c; do
+        for f in "${SRCS[@]}" tests/test_pdfcli.c tests/test_simulation.c tests/bench_sim.c tests/test_trace.c; do
             echo "  [CLANGD] Checking $f..."
             local out
             if ! out="$("$CLANGD" --compile-commands-dir="$BUILD_DIR" --check="$f" --clang-tidy --tweaks="" 2>&1)"; then
@@ -247,6 +250,229 @@ do_test() {
     do_lint
 }
 
+generate_synthetic_pdf() {
+    local out_pdf="$1"
+    echo "===> Generating synthetic stress PDF at $out_pdf..."
+    python3 - "$out_pdf" << 'PYEOF'
+import sys
+
+out_path = sys.argv[1]
+num_pages = 20
+objects = []
+
+def add_obj(body: str) -> int:
+    objects.append(body)
+    return len(objects)
+
+catalog_id = add_obj("")
+pages_id = add_obj("")
+font_id = add_obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+
+page_ids = []
+for p in range(1, num_pages + 1):
+    lines = ["BT /F1 18 Tf 72 740 Td", f"(Synthetic Stress Page {p}) Tj", "0 -24 Td /F1 11 Tf"]
+    for line_idx in range(1, 35):
+        lines.append(f"(Line {line_idx:02d}: pdf-cli benchmark stress text payload for rendering and search) Tj 0 -16 Td")
+    lines.append("ET")
+    lines.append("q 0.2 0.4 0.8 RG 2 w 72 100 468 40 re S Q")
+    stream_data = "\n".join(lines).encode("ascii")
+    content_id = add_obj(f"<< /Length {len(stream_data)} >>\nstream\n{stream_data.decode('ascii')}\nendstream")
+    page_id = add_obj(
+        f"<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 612 792] "
+        f"/Resources << /Font << /F1 {font_id} 0 R >> >> /Contents {content_id} 0 R >>"
+    )
+    page_ids.append(page_id)
+
+kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+objects[catalog_id - 1] = f"<< /Type /Catalog /Pages {pages_id} 0 R >>"
+objects[pages_id - 1] = f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>"
+
+buf = bytearray(b"%PDF-1.4\n")
+offsets = []
+for idx, body in enumerate(objects, start=1):
+    offsets.append(len(buf))
+    buf.extend(f"{idx} 0 obj\n{body}\nendobj\n".encode("ascii"))
+
+xref_offset = len(buf)
+buf.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+for off in offsets:
+    buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+buf.extend(f"trailer\n<< /Size {len(objects) + 1} /Root {catalog_id} 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n".encode("ascii"))
+
+with open(out_path, "wb") as f:
+    f.write(buf)
+PYEOF
+}
+
+do_bench() {
+    local mode="full"
+    local runs=""
+    local profile=1
+    local save_baseline=0
+    local compare_file=""
+    local pdfs=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --quick) mode="quick"; shift ;;
+            --runs)
+                if [[ $# -lt 2 ]]; then echo "Error: --runs requires a number" >&2; exit 1; fi
+                runs="$2"; shift 2 ;;
+            --profile) profile=1; shift ;;
+            --no-profile) profile=0; shift ;;
+            --save-baseline) save_baseline=1; shift ;;
+            --compare)
+                if [[ $# -lt 2 ]]; then echo "Error: --compare requires a file" >&2; exit 1; fi
+                compare_file="$2"; shift 2 ;;
+            --) shift; pdfs+=("$@"); break ;;
+            -h|--help)
+                echo "Usage: $0 bench [--quick] [--runs N] [--profile|--no-profile] [--save-baseline] [--compare <file>] [--] [pdf1 pdf2 ...]"
+                return 0 ;;
+            -*)
+                echo "Unknown bench option: $1" >&2
+                exit 1 ;;
+            *)
+                pdfs+=("$1"); shift ;;
+        esac
+    done
+
+    if [[ -z "$runs" ]]; then
+        if [[ "$mode" == "quick" ]]; then
+            runs=1
+        else
+            runs=3
+        fi
+    fi
+
+    echo "===> Building unstripped benchmark binary (pdf-cli-bench)..."
+    local bench_obj_dir="$BUILD_DIR/bench_obj"
+    local BENCH_CFLAGS=("$STD_FLAG" -O2 -g -fno-omit-frame-pointer $ARCH_FLAGS "${WARN_FLAGS[@]}" -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -DPDFCLI_TRACE)
+    mkdir -p "$bench_obj_dir"
+    local config_str="$CC ${BENCH_CFLAGS[*]}"
+    if [[ ! -f "$bench_obj_dir/.config_hash" || "$(cat "$bench_obj_dir/.config_hash")" != "$config_str" ]]; then
+        rm -f "$bench_obj_dir"/*.o "$bench_obj_dir"/*.d
+        echo "$config_str" > "$bench_obj_dir/.config_hash"
+    fi
+
+    local BENCH_OBJS=()
+    for src in "${SRCS[@]}"; do
+        local base
+        base="$(basename "$src" .c)"
+        local obj="$bench_obj_dir/${base}.o"
+        local dep="$bench_obj_dir/${base}.d"
+        BENCH_OBJS+=("$obj")
+
+        local rebuild=0
+        if [[ ! -f "$obj" || "$src" -nt "$obj" ]]; then
+            rebuild=1
+        elif [[ -f "$dep" ]]; then
+            while IFS= read -r header; do
+                if [[ -n "$header" && -f "$header" && "$header" -nt "$obj" ]]; then
+                    rebuild=1
+                    break
+                fi
+            done < <(tr ' ' '\n' < "$dep" | grep -v ':$' | grep -v '^$' | sed 's/\\$//' || true)
+        fi
+
+        if [[ "$rebuild" -eq 1 ]]; then
+            echo "  [CC-BENCH] $src"
+            $CC "${BENCH_CFLAGS[@]}" "${INCLUDES[@]}" -MMD -MP -c "$src" -o "$obj"
+        fi
+    done
+
+    prepare_opt_libs
+    local bench_bin="$BUILD_DIR/pdf-cli-bench"
+    echo "  [LINK-BENCH] $bench_bin"
+    $CC "${BENCH_CFLAGS[@]}" "${BENCH_OBJS[@]}" "${LIBS[@]}" -no-pie -Wl,--gc-sections -o "$bench_bin"
+
+    local bench_sim_bin="$BUILD_DIR/bench_sim"
+    if [[ ! -f "$bench_sim_bin" || tests/bench_sim.c -nt "$bench_sim_bin" ]]; then
+        echo "  [CC-BENCH] tests/bench_sim.c"
+        $CC "${BASE_CFLAGS[@]}" tests/bench_sim.c -o "$bench_sim_bin"
+    fi
+
+    if [[ ${#pdfs[@]} -eq 0 ]]; then
+        if [[ -f "$HOME/Downloads/Book-1.pdf" || -f "$HOME/Downloads/Unit-All.pdf" ]]; then
+            [[ -f "$HOME/Downloads/Book-1.pdf" ]] && pdfs+=("$HOME/Downloads/Book-1.pdf")
+            [[ -f "$HOME/Downloads/Unit-All.pdf" ]] && pdfs+=("$HOME/Downloads/Unit-All.pdf")
+        else
+            local synth_pdf="$BUILD_DIR/bench/synthetic_stress.pdf"
+            mkdir -p "$BUILD_DIR/bench"
+            generate_synthetic_pdf "$synth_pdf"
+            pdfs+=("$synth_pdf")
+        fi
+    fi
+
+    local out_dir="$BUILD_DIR/bench/latest"
+    rm -rf "$out_dir"
+    mkdir -p "$out_dir" "$out_dir/prof_tmp"
+
+    local bench_bin_abs
+    bench_bin_abs="$(cd "$(dirname "$bench_bin")" && pwd)/$(basename "$bench_bin")"
+    local out_dir_abs
+    out_dir_abs="$(cd "$out_dir" && pwd)"
+
+    echo "===> [Pass 1/3] Running clean PTY benchmark (mode=$mode, runs=$runs)..."
+    "$bench_sim_bin" --bin "$bench_bin_abs" --out-dir "$out_dir_abs" --runs "$runs" --mode "$mode" "${pdfs[@]}"
+
+    if [[ "$profile" -eq 1 ]]; then
+        if [[ -f /usr/lib/libprofiler.so ]]; then
+            echo "===> [Pass 2/3] Running CPU profiling (gperftools libprofiler)..."
+            for pdf in "${pdfs[@]}"; do
+                local doc
+                doc="$(basename "$pdf")"
+                local cpu_wrap="$out_dir_abs/prof_tmp/cpu_wrap.sh"
+                cat << EOF > "$cpu_wrap"
+#!/usr/bin/env bash
+if [[ \$# -eq 1 && "\$1" == "$pdf" ]]; then
+    exec env LD_PRELOAD=/usr/lib/libprofiler.so CPUPROFILE="$out_dir_abs/cpu_${doc}.prof" "$bench_bin_abs" "\$@"
+fi
+exec "$bench_bin_abs" "\$@"
+EOF
+                chmod +x "$cpu_wrap"
+                "$bench_sim_bin" --bin "$cpu_wrap" --out-dir "$out_dir_abs/prof_tmp" --runs 1 --mode quick --no-trace "$pdf"
+            done
+        else
+            echo "Notice: /usr/lib/libprofiler.so not found, skipping CPU profiling."
+        fi
+
+        if [[ -f /usr/lib/libtcmalloc_and_profiler.so ]]; then
+            echo "===> [Pass 3/3] Running Heap profiling (gperftools libtcmalloc_and_profiler)..."
+            : > "$out_dir_abs/heap_stderr.log"
+            for pdf in "${pdfs[@]}"; do
+                local doc
+                doc="$(basename "$pdf")"
+                local heap_wrap="$out_dir_abs/prof_tmp/heap_wrap.sh"
+                cat << EOF > "$heap_wrap"
+#!/usr/bin/env bash
+if [[ \$# -eq 1 && "\$1" == "$pdf" ]]; then
+    exec env LD_PRELOAD=/usr/lib/libtcmalloc_and_profiler.so HEAPPROFILE="$out_dir_abs/heap_${doc}" "$bench_bin_abs" "\$@" 2>> "$out_dir_abs/heap_stderr.log"
+fi
+exec "$bench_bin_abs" "\$@"
+EOF
+                chmod +x "$heap_wrap"
+                "$bench_sim_bin" --bin "$heap_wrap" --out-dir "$out_dir_abs/prof_tmp" --runs 1 --mode quick --no-trace "$pdf"
+            done
+        else
+            echo "Notice: /usr/lib/libtcmalloc_and_profiler.so not found, skipping Heap profiling."
+        fi
+    fi
+
+    rm -rf "$out_dir_abs/prof_tmp"
+
+    local analyze_args=(--bench-dir "$out_dir_abs" --bin "$bench_bin_abs")
+    if [[ "$save_baseline" -eq 1 ]]; then
+        analyze_args+=(--save-baseline "$BUILD_DIR/bench/baseline.json")
+    fi
+    if [[ -n "$compare_file" ]]; then
+        analyze_args+=(--compare "$compare_file")
+    fi
+
+    echo "===> Analyzing benchmark artifacts..."
+    python3 tests/bench_analyze.py "${analyze_args[@]}"
+    echo "===> Benchmark complete! Artifacts in: $out_dir"
+}
+
 do_clean() {
     rm -rf "$BUILD_DIR" "$BINARY"
     echo "===> Clean complete."
@@ -263,7 +489,8 @@ case "${1:-build}" in
     build) do_build ;;
     test) do_test ;;
     lint) do_lint ;;
+    bench) shift; do_bench "$@" ;;
     clean) do_clean ;;
     install) do_install ;;
-    *) echo "Usage: $0 {build|test|lint|clean|install}"; exit 1 ;;
+    *) echo "Usage: $0 {build|test|lint|bench|clean|install}"; exit 1 ;;
 esac
