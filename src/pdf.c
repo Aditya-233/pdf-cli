@@ -1,4 +1,5 @@
 #include "pdfcli.h"
+#include "trace.h"
 #include <string.h>
 #include <math.h>
 #include <malloc.h>
@@ -12,9 +13,13 @@ static void dummy_warning_cb(void *user, const char *msg) {
 
 [[nodiscard]] pdf_doc_t *pdf_open(const char *path) {
     if (!path || !*path) return nullptr;
+    TRACE_SPAN_BEGIN(t_open);
     // Bounded MuPDF context store budget to prevent memory runaway
     fz_context *ctx = fz_new_context(nullptr, nullptr, PDFCLI_STORE_BUDGET);
-    if (!ctx) return nullptr;
+    if (!ctx) {
+        TRACE_SPAN_END(t_open, "pdf", "pdf.open", "\"page_count\":%d", 0);
+        return nullptr;
+    }
 
     fz_set_warning_callback(ctx, dummy_warning_cb, nullptr);
     fz_set_error_callback(ctx, dummy_warning_cb, nullptr);
@@ -31,6 +36,7 @@ static void dummy_warning_cb(void *user, const char *msg) {
 
     if (!doc) {
         fz_drop_context(ctx);
+        TRACE_SPAN_END(t_open, "pdf", "pdf.open", "\"page_count\":%d", 0);
         return nullptr;
     }
 
@@ -55,6 +61,7 @@ static void dummy_warning_cb(void *user, const char *msg) {
         fprintf(stderr, "Error: PDF '%s' is encrypted and requires a password.\n", safe_path);
         fz_drop_document(ctx, doc);
         fz_drop_context(ctx);
+        TRACE_SPAN_END(t_open, "pdf", "pdf.open", "\"page_count\":%d", 0);
         return nullptr;
     }
 
@@ -73,6 +80,7 @@ static void dummy_warning_cb(void *user, const char *msg) {
         fprintf(stderr, "Error: PDF '%s' has 0 readable pages or corrupted page tree.\n", safe_path);
         fz_drop_document(ctx, doc);
         fz_drop_context(ctx);
+        TRACE_SPAN_END(t_open, "pdf", "pdf.open", "\"page_count\":%d", 0);
         return nullptr;
     }
 
@@ -80,12 +88,14 @@ static void dummy_warning_cb(void *user, const char *msg) {
     if (!p) {
         fz_drop_document(ctx, doc);
         fz_drop_context(ctx);
+        TRACE_SPAN_END(t_open, "pdf", "pdf.open", "\"page_count\":%d", 0);
         return nullptr;
     }
 
     p->ctx = ctx;
     p->doc = doc;
     p->page_count = page_count;
+    TRACE_SPAN_END(t_open, "pdf", "pdf.open", "\"page_count\":%d", page_count);
     return p;
 }
 
@@ -115,6 +125,7 @@ static fz_rect sanitize_page_bounds(fz_rect b) {
     const fz_rect fallback_rect = { .x0 = 0.0f, .y0 = 0.0f, .x1 = 612.0f, .y1 = 792.0f };
     if (!p || !p->ctx || !p->doc || page < 0 || page >= p->page_count) return (fz_rect){0};
 
+    TRACE_SPAN_BEGIN(t_bounds);
     fz_rect b = fallback_rect;
     fz_page *pg = nullptr;
     fz_var(pg);
@@ -134,6 +145,7 @@ static fz_rect sanitize_page_bounds(fz_rect b) {
         b = fallback_rect;
     }
 
+    TRACE_SPAN_END(t_bounds, "pdf", "pdf.page_bounds", "\"page\":%d", page);
     return b;
 }
 
@@ -149,6 +161,7 @@ bool pdf_render_page_slice(pdf_doc_t *p, int page, double scale, int sx, int sy,
     // Scale range & finiteness check
     if (isnan(scale) || isinf(scale) || scale <= 0.0001 || scale > 10000.0) return false;
 
+    TRACE_SPAN_BEGIN(t_slice);
     bool ok = false;
     fz_page *pg = nullptr;
     fz_device *dev = nullptr;
@@ -187,6 +200,7 @@ bool pdf_render_page_slice(pdf_doc_t *p, int page, double scale, int sx, int sy,
         ok = false;
     }
 
+    TRACE_SPAN_END(t_slice, "pdf", "pdf.render_page_slice", "\"page\":%d,\"vw\":%d,\"vh\":%d,\"scale\":%.3f", page, vw, vh, scale);
     return ok;
 }
 
@@ -272,6 +286,7 @@ static void walk_outline(fz_context *ctx, fz_document *doc, fz_outline *o, int l
     *out_count = 0;
     if (!p || !p->ctx || !p->doc) return nullptr;
 
+    TRACE_SPAN_BEGIN(t_toc);
     toc_item_t *items = nullptr;
     size_t cnt = 0, cap = 0;
     fz_outline *out = nullptr;
@@ -297,6 +312,7 @@ static void walk_outline(fz_context *ctx, fz_document *doc, fz_outline *o, int l
     }
 
     *out_count = cnt;
+    TRACE_SPAN_END(t_toc, "pdf", "pdf.get_toc", "\"items\":%zu", cnt);
     return items;
 }
 
@@ -314,14 +330,22 @@ void pdf_free_toc(toc_item_t *items, size_t count) {
     *out_count = 0;
     if (!p || !p->ctx || !p->doc || !needle || !*needle) return nullptr;
 
+    TRACE_SPAN_BEGIN(t_search);
     const size_t MAX_SEARCH_HITS = 2000;
     size_t cap = 32;
     search_hit_t *hits = (search_hit_t *)malloc(cap * sizeof(search_hit_t));
     if (!hits) {
         if (out_status) *out_status = SEARCH_ERROR;
+#ifdef PDFCLI_TRACE
+        int st_err = (int)SEARCH_ERROR;
+        TRACE_SPAN_END(t_search, "pdf", "pdf.search_text", "\"pages_scanned\":%d,\"hits\":%zu,\"status\":%d", 0, (size_t)0, st_err);
+#endif
         return nullptr;
     }
 
+#ifdef PDFCLI_TRACE
+    int pages_scanned = 0;
+#endif
     size_t cnt = 0;
     fz_page *pg = nullptr;
     fz_var(hits);
@@ -333,6 +357,9 @@ void pdf_free_toc(toc_item_t *items, size_t count) {
         for (int pg_idx = 0; pg_idx < p->page_count && cnt < MAX_SEARCH_HITS; pg_idx++) {
             pg = fz_load_page(p->ctx, p->doc, pg_idx);
             if (!pg) continue;
+#ifdef PDFCLI_TRACE
+            pages_scanned++;
+#endif
 
             int quad_cap = 64;
             fz_quad *quads = (fz_quad *)malloc((size_t)quad_cap * sizeof(fz_quad));
@@ -386,7 +413,9 @@ void pdf_free_toc(toc_item_t *items, size_t count) {
             pg = nullptr;
         }
 #if defined(__GLIBC__)
+        TRACE_SPAN_BEGIN(t_trim);
         malloc_trim(0);
+        TRACE_SPAN_END(t_trim, "pdf", "pdf.search_trim");
 #endif
     } fz_catch(p->ctx) {
         if (out_status && *out_status == SEARCH_OK) {
@@ -395,6 +424,10 @@ void pdf_free_toc(toc_item_t *items, size_t count) {
     }
 
     *out_count = cnt;
+#ifdef PDFCLI_TRACE
+    int st = out_status ? (int)(*out_status) : (int)SEARCH_OK;
+#endif
+    TRACE_SPAN_END(t_search, "pdf", "pdf.search_text", "\"pages_scanned\":%d,\"hits\":%zu,\"status\":%d", pages_scanned, cnt, st);
     return hits;
 }
 

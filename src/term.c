@@ -1,4 +1,5 @@
 #include "pdfcli.h"
+#include "trace.h"
 #include <termios.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
@@ -166,18 +167,20 @@ void term_sync_end(void) {
 }
 
 void term_get_size(int *cols, int *rows, int *px_w, int *px_h) {
+    TRACE_SPAN_BEGIN(t_size);
     struct winsize ws = {0};
+    int c = 80, r = 24, pw = 720, ph = 432;
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
-        if (cols) *cols = ws.ws_col;
-        if (rows) *rows = ws.ws_row;
-        if (px_w) *px_w = ws.ws_xpixel > 0 ? (int)ws.ws_xpixel : ((int)ws.ws_col * 9);
-        if (px_h) *px_h = ws.ws_ypixel > 0 ? (int)ws.ws_ypixel : ((int)ws.ws_row * 18);
-    } else {
-        if (cols) *cols = 80;
-        if (rows) *rows = 24;
-        if (px_w) *px_w = 720;
-        if (px_h) *px_h = 432;
+        c = ws.ws_col;
+        r = ws.ws_row;
+        pw = ws.ws_xpixel > 0 ? (int)ws.ws_xpixel : ((int)ws.ws_col * 9);
+        ph = ws.ws_ypixel > 0 ? (int)ws.ws_ypixel : ((int)ws.ws_row * 18);
     }
+    if (cols) *cols = c;
+    if (rows) *rows = r;
+    if (px_w) *px_w = pw;
+    if (px_h) *px_h = ph;
+    TRACE_SPAN_END(t_size, "term", "term.get_size", "\"cols\":%d,\"rows\":%d,\"px_w\":%d,\"px_h\":%d", c, r, pw, ph);
 }
 
 static int fill_in_buf(int timeout_ms) {
@@ -209,7 +212,7 @@ static int fill_in_buf(int timeout_ms) {
     return 0;
 }
 
-int term_read_key(int timeout_ms, int *mouse_col, int *mouse_row) {
+static int term_read_key_impl(int timeout_ms, int *mouse_col, int *mouse_row) {
     if (s_needs_reenter) {
         s_needs_reenter = 0;
         struct termios raw = s_orig_termios;
@@ -417,4 +420,11 @@ int term_read_key(int timeout_ms, int *mouse_col, int *mouse_row) {
 
     in_buf_consume(1);
     return KEY_NONE;
+}
+
+int term_read_key(int timeout_ms, int *mouse_col, int *mouse_row) {
+    TRACE_SPAN_BEGIN(t_key);
+    int key = term_read_key_impl(timeout_ms, mouse_col, mouse_row);
+    TRACE_SPAN_END(t_key, "term", "term.read_key", "\"key\":%d", key);
+    return key;
 }

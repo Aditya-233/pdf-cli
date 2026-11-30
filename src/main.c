@@ -8,6 +8,7 @@
 
 #include <malloc.h>
 #include "pdfcli.h"
+#include "trace.h"
 
 typedef struct {
     char* path;
@@ -410,6 +411,7 @@ static void scroll_to_hit(tab_t* t, size_t hit_idx, int px_w, int content_h_px) 
 
 static void render_frame(tab_t* tabs, int tab_count, int active_tab, bool show_hud) {
     if (tab_count <= 0 || active_tab < 0 || active_tab >= tab_count) return;
+    TRACE_SPAN_BEGIN(t_frame);
     tab_t* t = &tabs[active_tab];
 
     int cols = 0, rows = 0, px_w = 0, px_h = 0;
@@ -417,6 +419,7 @@ static void render_frame(tab_t* tabs, int tab_count, int active_tab, bool show_h
     if (cols < 10 || rows < 3) {
         printf("\033[1;1HTerminal too small (min 10x3)");
         fflush(stdout);
+        TRACE_SPAN_END(t_frame, "render", "render.frame");
         return;
     }
 
@@ -428,13 +431,19 @@ static void render_frame(tab_t* tabs, int tab_count, int active_tab, bool show_h
     if (content_h_px < 1) content_h_px = 1;
     if (content_h_px > 16384) content_h_px = 16384;
 
-    if (!update_tab_layout(t, px_w, content_h_px)) return;
-    if (!t->page_y || !t->page_h) return;
+    TRACE_SPAN_BEGIN(t_layout);
+    bool layout_ok = update_tab_layout(t, px_w, content_h_px);
+    TRACE_SPAN_END(t_layout, "layout", "layout.update_tab");
+    if (!layout_ok || !t->page_y || !t->page_h) {
+        TRACE_SPAN_END(t_frame, "render", "render.frame");
+        return;
+    }
 
     term_sync_begin();
     printf("\033]11;%s\007", t->dark ? "#000000" : "#181818");
 
     fz_context* ctx = t->doc->ctx;
+    TRACE_SPAN_BEGIN(t_valloc);
     if (!s_vpix || s_vpix_w != px_w || s_vpix_h != content_h_px || s_vpix_ctx != ctx) {
         if (s_vpix && s_vpix_ctx) {
             fz_drop_pixmap(s_vpix_ctx, s_vpix);
@@ -452,15 +461,22 @@ static void render_frame(tab_t* tabs, int tab_count, int active_tab, bool show_h
             s_vpix_ctx = nullptr;
         }
     }
+    TRACE_SPAN_END(t_valloc, "render", "render.vpix_alloc");
 
     fz_pixmap* vpix = s_vpix;
 
     if (vpix) {
+        TRACE_SPAN_BEGIN(t_vclear);
         fz_clear_pixmap_with_value(ctx, vpix, t->dark ? 0xFF : 0x18);
+        TRACE_SPAN_END(t_vclear, "render", "render.vpix_clear");
 
         int start_page = find_first_visible_page(t, t->virtual_y);
         double zoom = (double)t->zoom_pct / 100.0;
 
+        TRACE_SPAN_BEGIN(t_pages);
+#ifdef PDFCLI_TRACE
+        int pages_drawn = 0;
+#endif
         for (int i = start_page; i < t->page_count; i++) {
             int64_t y0 = t->page_y[i], y1 = y0 + t->page_h[i];
             if (y1 <= t->virtual_y) continue;
@@ -502,12 +518,20 @@ static void render_frame(tab_t* tabs, int tab_count, int active_tab, bool show_h
             int64_t v1 = (t->virtual_y + content_h_px < page_y1) ? (t->virtual_y + content_h_px) : page_y1;
             if (v1 <= v0) continue;
 
-            pdf_render_page_slice(t->doc, i, scale, sx, (int)(v0 - page_y0), slice_w,
-                                  (int)(v1 - v0), vpix, dst_x, (int)(v0 - t->virtual_y));
+            if (pdf_render_page_slice(t->doc, i, scale, sx, (int)(v0 - page_y0), slice_w,
+                                      (int)(v1 - v0), vpix, dst_x, (int)(v0 - t->virtual_y))) {
+#ifdef PDFCLI_TRACE
+                pages_drawn++;
+#endif
+            }
         }
+        TRACE_SPAN_END(t_pages, "render", "render.pages", "\"pages_drawn\":%d", pages_drawn);
 
+        TRACE_SPAN_BEGIN(t_hl);
         draw_search_highlights(vpix, t, px_w, content_h_px);
+        TRACE_SPAN_END(t_hl, "render", "render.search_highlights");
 
+        TRACE_SPAN_BEGIN(t_dark);
         if (t->dark) {
             for (int y = 0; y < vpix->h; y++) {
                 unsigned char* row = vpix->samples + (size_t)y * (size_t)vpix->stride;
@@ -516,21 +540,27 @@ static void render_frame(tab_t* tabs, int tab_count, int active_tab, bool show_h
                 for (int x = 0; x < rb; x++) row[x] = (unsigned char)(255 - row[x]);
             }
         }
+        TRACE_SPAN_END(t_dark, "render", "render.dark_invert");
 
         sixel_draw(vpix, 1, show_hud ? 2 : 1);
     }
 
+    TRACE_SPAN_BEGIN(t_hud);
     if (show_hud) render_top_hud(tabs, tab_count, active_tab, cols);
+    TRACE_SPAN_END(t_hud, "render", "render.top_hud");
     term_sync_end();
+    TRACE_SPAN_END(t_frame, "render", "render.frame");
 }
 
 static void show_toc_modal(tab_t* tabs, int tab_count, int active_tab, bool show_hud) {
     if (tab_count <= 0 || active_tab < 0 || active_tab >= tab_count) return;
+    TRACE_SPAN_BEGIN(t_toc_modal);
     tab_t* t = &tabs[active_tab];
     size_t toc_cnt = 0;
     toc_item_t* toc = pdf_get_toc(t->doc, &toc_cnt);
     if (!toc || toc_cnt == 0) {
         pdf_free_toc(toc, toc_cnt);
+        TRACE_SPAN_END(t_toc_modal, "ui", "show_toc_modal");
         return;
     }
 
@@ -745,6 +775,7 @@ static void show_toc_modal(tab_t* tabs, int tab_count, int active_tab, bool show
 
     pdf_free_toc(toc, toc_cnt);
     render_frame(tabs, tab_count, active_tab, show_hud);
+    TRACE_SPAN_END(t_toc_modal, "ui", "show_toc_modal");
 }
 
 typedef enum {
@@ -822,6 +853,7 @@ static prompt_result_t prompt_input(const char* prompt, char* buf, size_t maxlen
 }
 
 static void show_search_prompt(tab_t* tabs, int tab_count, int active_tab, bool show_hud) {
+    TRACE_SPAN_BEGIN(t_search_prompt);
     tab_t* t = &tabs[active_tab];
     char query[64] = {0};
     prompt_result_t res = prompt_input("Search:", query, sizeof(query));
@@ -866,9 +898,11 @@ static void show_search_prompt(tab_t* tabs, int tab_count, int active_tab, bool 
         }
     }
     render_frame(tabs, tab_count, active_tab, show_hud);
+    TRACE_SPAN_END(t_search_prompt, "ui", "show_search_prompt");
 }
 
 static void show_page_jump_prompt(tab_t* tabs, int tab_count, int active_tab, bool show_hud) {
+    TRACE_SPAN_BEGIN(t_jump_prompt);
     tab_t* t = &tabs[active_tab];
     char num[16] = {0}, prompt[32];
     snprintf(prompt, sizeof(prompt), "Go to page (1-%d):", t->page_count);
@@ -882,6 +916,7 @@ static void show_page_jump_prompt(tab_t* tabs, int tab_count, int active_tab, bo
         }
     }
     render_frame(tabs, tab_count, active_tab, show_hud);
+    TRACE_SPAN_END(t_jump_prompt, "ui", "show_page_jump_prompt");
 }
 
 static void free_tab(tab_t* t) {
@@ -901,6 +936,7 @@ static void free_tab(tab_t* t) {
 }
 
 int main(int argc, char** argv) {
+    TRACE_INIT();
     bool dark_default = false;
     int first_file_idx = 1;
 
@@ -1009,6 +1045,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    TRACE_MEM_SNAPSHOT("startup");
+
     if (!term_enter_raw()) {
         fprintf(stderr, "Error: failed to initialize raw terminal mode.\n");
         for (int i = 0; i < tab_count; i++) free_tab(&tabs[i]);
@@ -1022,7 +1060,9 @@ int main(int argc, char** argv) {
 
     while (tab_count > 0) {
         int mouse_col = 0, mouse_row = 0;
+        TRACE_SPAN_BEGIN(t_input);
         int key = term_read_key(500, &mouse_col, &mouse_row);
+        TRACE_SPAN_END(t_input, "input", "input.read_key", "\"key\":%d", key);
         if (key == KEY_NONE) continue;
         if (key == KEY_EOF || key == 'q' || key == KEY_CTRL_C || key == 3) break;
 
@@ -1175,6 +1215,7 @@ int main(int argc, char** argv) {
         if (redraw) render_frame(tabs, tab_count, active_tab, show_hud);
     }
 
+    TRACE_SPAN_BEGIN(t_shutdown);
     term_restore();
 
     main_free_buffers();
@@ -1185,5 +1226,8 @@ int main(int argc, char** argv) {
 #if defined(__GLIBC__)
     malloc_trim(0);
 #endif
+    TRACE_SPAN_END(t_shutdown, "app", "app.shutdown");
+    TRACE_MEM_SNAPSHOT("shutdown");
+    TRACE_SHUTDOWN();
     return 0;
 }

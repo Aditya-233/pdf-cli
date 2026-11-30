@@ -32,7 +32,7 @@ INCLUDES=(-Iinclude -isystem depends/go-fitz/include -isystem depends/libsixel/i
 BINARY="${BINARY:-pdf-cli}"
 PREFIX="${PREFIX:-$HOME/.local/bin}"
 BUILD_DIR="${BUILD_DIR:-build}"
-SRCS=(src/util.c src/pdf.c src/term.c src/sixel.c src/main.c src/mupdf_opt.c)
+SRCS=(src/util.c src/pdf.c src/term.c src/sixel.c src/main.c src/mupdf_opt.c src/trace.c)
 LIBS=(depends/libsixel/libsixel.a "$BUILD_DIR/libs/libmupdf_opt.a" "$BUILD_DIR/libs/libthird_opt.a" -lz -ljpeg -lm -lpthread)
 
 prepare_opt_libs() {
@@ -171,6 +171,7 @@ do_lint() {
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c src/sixel.c", "file": "src/sixel.c" },
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c src/main.c", "file": "src/main.c" },
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c src/mupdf_opt.c", "file": "src/mupdf_opt.c" },
+  { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c src/trace.c", "file": "src/trace.c" },
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c tests/test_pdfcli.c", "file": "tests/test_pdfcli.c" },
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c tests/test_simulation.c", "file": "tests/test_simulation.c" }
 ]
@@ -183,8 +184,8 @@ EOF
                 echo "Error: Clangd failed on $f"
                 exit 1
             fi
-            echo "$out" | grep -E "All checks completed|FAIL|ERROR|error:" || true
-            if echo "$out" | grep -qE "FAIL|ERROR|error:"; then
+            echo "$out" | grep -v "Found definition heuristically" | grep -E "All checks completed|FAIL|ERROR|error:" || true
+            if echo "$out" | grep -v "Found definition heuristically" | grep -qE "FAIL|ERROR|error:"; then
                 echo "Error: Clangd detected error in $f"
                 exit 1
             fi
