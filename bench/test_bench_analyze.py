@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-# Ensure tests/ is importable
+# Ensure bench/ is importable
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import bench_analyze  # noqa: E402

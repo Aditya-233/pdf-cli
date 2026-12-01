@@ -32,7 +32,7 @@ INCLUDES=(-Iinclude -isystem depends/go-fitz/include -isystem depends/libsixel/i
 BINARY="${BINARY:-pdf-cli}"
 PREFIX="${PREFIX:-$HOME/.local/bin}"
 BUILD_DIR="${BUILD_DIR:-build}"
-SRCS=(src/util.c src/pdf.c src/term.c src/sixel.c src/main.c src/mupdf_opt.c src/trace.c)
+SRCS=(src/util.c src/pdf.c src/term.c src/sixel.c src/ui.c src/main.c src/mupdf_opt.c src/trace.c)
 LIBS=(depends/libsixel/libsixel.a "$BUILD_DIR/libs/libmupdf_opt.a" "$BUILD_DIR/libs/libthird_opt.a" -lz -ljpeg -lm -lpthread)
 
 prepare_opt_libs() {
@@ -153,7 +153,7 @@ do_lint() {
     echo "===================================================="
     local lint_dir="$BUILD_DIR/lint"
     mkdir -p "$lint_dir"
-    $CC "${BASE_CFLAGS[@]}" -fanalyzer "${INCLUDES[@]}" -c "${SRCS[@]}" tests/test_pdfcli.c tests/test_simulation.c tests/bench_sim.c
+    $CC "${BASE_CFLAGS[@]}" -fanalyzer "${INCLUDES[@]}" -c "${SRCS[@]}" tests/test_pdfcli.c tests/test_simulation.c bench/bench_sim.c
     rm -f *.o
     $CC "${BASE_CFLAGS[@]}" -DPDFCLI_TRACE -fanalyzer "${INCLUDES[@]}" -c "${SRCS[@]}" tests/test_trace.c
     mv *.o "$lint_dir/" 2>/dev/null || true
@@ -171,16 +171,17 @@ do_lint() {
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c src/pdf.c", "file": "src/pdf.c" },
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c src/term.c", "file": "src/term.c" },
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c src/sixel.c", "file": "src/sixel.c" },
+  { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c src/ui.c", "file": "src/ui.c" },
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c src/main.c", "file": "src/main.c" },
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c src/mupdf_opt.c", "file": "src/mupdf_opt.c" },
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c src/trace.c", "file": "src/trace.c" },
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c tests/test_pdfcli.c", "file": "tests/test_pdfcli.c" },
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c tests/test_simulation.c", "file": "tests/test_simulation.c" },
-  { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c tests/bench_sim.c", "file": "tests/bench_sim.c" },
+  { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic ${INCLUDES[*]} -c bench/bench_sim.c", "file": "bench/bench_sim.c" },
   { "directory": "$REPO_ROOT", "command": "$CC $STD_FLAG -Wall -Wextra -Wpedantic -DPDFCLI_TRACE ${INCLUDES[*]} -c tests/test_trace.c", "file": "tests/test_trace.c" }
 ]
 EOF
-        for f in "${SRCS[@]}" tests/test_pdfcli.c tests/test_simulation.c tests/bench_sim.c tests/test_trace.c; do
+        for f in "${SRCS[@]}" tests/test_pdfcli.c tests/test_simulation.c bench/bench_sim.c tests/test_trace.c; do
             echo "  [CLANGD] Checking $f..."
             local out
             if ! out="$("$CLANGD" --compile-commands-dir="$BUILD_DIR" --check="$f" --clang-tidy --tweaks="" 2>&1)"; then
@@ -415,9 +416,9 @@ do_bench() {
     $CC "${BENCH_CFLAGS[@]}" "${BENCH_OBJS[@]}" "${LIBS[@]}" -no-pie -Wl,--gc-sections -o "$bench_bin"
 
     local bench_sim_bin="$BUILD_DIR/bench_sim"
-    if [[ ! -f "$bench_sim_bin" || tests/bench_sim.c -nt "$bench_sim_bin" ]]; then
-        echo "  [CC-BENCH] tests/bench_sim.c"
-        $CC "${BASE_CFLAGS[@]}" tests/bench_sim.c -o "$bench_sim_bin"
+    if [[ ! -f "$bench_sim_bin" || bench/bench_sim.c -nt "$bench_sim_bin" ]]; then
+        echo "  [CC-BENCH] bench/bench_sim.c"
+        $CC "${BASE_CFLAGS[@]}" bench/bench_sim.c -o "$bench_sim_bin"
     fi
 
     if [[ ${#pdfs[@]} -eq 0 ]]; then
@@ -545,7 +546,7 @@ EOF
     fi
 
     echo "===> Analyzing benchmark artifacts..."
-    python3 tests/bench_analyze.py "${analyze_args[@]}"
+    python3 bench/bench_analyze.py "${analyze_args[@]}"
     echo "===> Benchmark complete! Artifacts in: $out_dir"
 }
 
