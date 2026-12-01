@@ -11,7 +11,7 @@
 #define MIN_ZOOM_PCT 20
 #define MAX_ZOOM_PCT 500
 #define DEFAULT_ZOOM_PCT 100
-#define PDFCLI_STORE_BUDGET (512 * 1024)
+#define PDFCLI_STORE_BUDGET (16 * 1024 * 1024)
 
 typedef enum {
     FIT_WIDTH = 0,
@@ -67,15 +67,19 @@ typedef struct {
     fz_rect rect;
 } search_hit_t;
 
+struct pdf_page_cache;
+
 typedef struct {
     fz_context *ctx;
     fz_document *doc;
     int page_count;
+    struct pdf_page_cache *page_cache;
 } pdf_doc_t;
 
 // PDF Engine (Fitz)
 [[nodiscard]] pdf_doc_t *pdf_open(const char *path);
 void pdf_close(pdf_doc_t *doc);
+void pdf_release_cache(pdf_doc_t *doc);
 [[nodiscard]] fz_rect pdf_page_bounds(pdf_doc_t *doc, int page);
 bool pdf_render_page_slice(pdf_doc_t *doc, int page, double scale, int sx, int sy, int vw, int vh, fz_pixmap *dst, int dst_x, int dst_y);
 [[nodiscard]] fz_pixmap *pdf_render_viewport(pdf_doc_t *doc, int page, double scale, int scroll_y, int vw, int vh, bool dark);

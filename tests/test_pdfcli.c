@@ -432,6 +432,67 @@ int main(void) {
     pdf_close(dense_doc);
     printf(" PASSED\n");
 
+    // Test 16: LRU Page Pixmap Cache Consistency & pdf_release_cache()
+    printf("  [TEST 16] LRU page cache slice consistency & pdf_release_cache...");
+    fflush(stdout);
+    pdf_doc_t *cache_doc = pdf_open(sample_pdf);
+    TEST_CHECK(cache_doc != NULL, "Opened sample PDF for cache test");
+    fz_pixmap *slice_a = fz_new_pixmap_with_bbox(cache_doc->ctx, fz_device_rgb(cache_doc->ctx), fz_make_irect(0, 0, 200, 200), nullptr, 0);
+    fz_pixmap *slice_b = fz_new_pixmap_with_bbox(cache_doc->ctx, fz_device_rgb(cache_doc->ctx), fz_make_irect(0, 0, 200, 200), nullptr, 0);
+    TEST_CHECK(slice_a != NULL && slice_b != NULL, "Allocated cache test pixmaps");
+    TEST_CHECK(pdf_render_page_slice(cache_doc, 0, 1.0, 50, 50, 200, 200, slice_a, 0, 0), "First slice render (cache miss)");
+    TEST_CHECK(pdf_render_page_slice(cache_doc, 0, 1.0, 50, 50, 200, 200, slice_b, 0, 0), "Second slice render (cache hit)");
+    TEST_CHECK(memcmp(slice_a->samples, slice_b->samples, (size_t)slice_a->h * (size_t)slice_a->stride) == 0, "Cache hit matches cache miss byte-for-byte");
+    pdf_release_cache(cache_doc);
+    TEST_CHECK(pdf_render_page_slice(cache_doc, 0, 1.0, 50, 50, 200, 200, slice_b, 0, 0), "Render after pdf_release_cache succeeded");
+    TEST_CHECK(memcmp(slice_a->samples, slice_b->samples, (size_t)slice_a->h * (size_t)slice_a->stride) == 0, "Post-release render matches byte-for-byte");
+    fz_drop_pixmap(cache_doc->ctx, slice_a);
+    fz_drop_pixmap(cache_doc->ctx, slice_b);
+    pdf_close(cache_doc);
+    printf(" PASSED\n");
+
+    // Test 17: Custom Sixel Encoder Framing & Cached Palette Reuse
+    printf("  [TEST 17] Custom Sixel encoder framing & cached palette reuse...");
+    fflush(stdout);
+    pdf_doc_t *sx_doc = pdf_open(sample_pdf);
+    TEST_CHECK(sx_doc != NULL, "Opened sample PDF for Sixel test");
+    fz_pixmap *sx_pix = pdf_render_viewport(sx_doc, 0, 1.0, 0, 128, 64, false);
+    TEST_CHECK(sx_pix != NULL, "Rendered Sixel test pixmap");
+    char sx_out_path[512];
+    snprintf(sx_out_path, sizeof(sx_out_path), "%s/sixel_out.bin", temp_dir);
+    int sv_out = dup(STDOUT_FILENO);
+    TEST_CHECK(sv_out >= 0, "dup STDOUT failed");
+    FILE *sx_fp = fopen(sx_out_path, "wb");
+    TEST_CHECK(sx_fp != NULL, "open sixel_out.bin failed");
+    dup2(fileno(sx_fp), STDOUT_FILENO);
+    bool sx_ok1 = sixel_draw(sx_pix, 1, 1);
+    bool sx_ok2 = sixel_draw(sx_pix, 1, 1); // exercises cached palette fast path
+    fflush(stdout);
+    dup2(sv_out, STDOUT_FILENO);
+    close(sv_out);
+    fclose(sx_fp);
+    TEST_CHECK(sx_ok1 && sx_ok2, "Both Sixel encodes succeeded");
+    FILE *sx_rd = fopen(sx_out_path, "rb");
+    TEST_CHECK(sx_rd != NULL, "read sixel_out.bin failed");
+    fseek(sx_rd, 0, SEEK_END);
+    long sx_sz = ftell(sx_rd);
+    rewind(sx_rd);
+    TEST_CHECK(sx_sz > 20, "Sixel output non-empty");
+    char *sx_buf = (char *)malloc((size_t)sx_sz + 1);
+    TEST_CHECK(sx_buf != NULL, "malloc sx_buf");
+    size_t sx_read = fread(sx_buf, 1, (size_t)sx_sz, sx_rd);
+    sx_buf[sx_read] = '\0';
+    fclose(sx_rd);
+    TEST_CHECK(strstr(sx_buf, "\033Pq\"1;1;128;64") != NULL, "Sixel DCS header and raster attrs present");
+    TEST_CHECK(strstr(sx_buf, "#0;2;") != NULL, "Sixel palette entry present");
+    TEST_CHECK(sx_read >= 2 && sx_buf[sx_read - 2] == '\033' && sx_buf[sx_read - 1] == '\\', "Sixel ST terminator present");
+    free(sx_buf);
+    unlink(sx_out_path);
+    fz_drop_pixmap(sx_doc->ctx, sx_pix);
+    pdf_close(sx_doc);
+    sixel_free_buffers();
+    printf(" PASSED\n");
+
     // Clean up temporary test files
     unlink(sample_pdf);
     unlink(mixed_pdf);

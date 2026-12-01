@@ -1058,6 +1058,8 @@ int main(int argc, char** argv) {
     bool show_hud = false;
     render_frame(tabs, tab_count, active_tab, show_hud);
 
+    const int MAX_COALESCE_KEYS = 128;
+
     while (tab_count > 0) {
         int mouse_col = 0, mouse_row = 0;
         TRACE_SPAN_BEGIN(t_input);
@@ -1066,153 +1068,229 @@ int main(int argc, char** argv) {
         if (key == KEY_NONE) continue;
         if (key == KEY_EOF || key == 'q' || key == KEY_CTRL_C || key == 3) break;
 
-        tab_t* t = &tabs[active_tab];
         int cols = 0, rows = 0, px_w = 0, px_h = 0;
         term_get_size(&cols, &rows, &px_w, &px_h);
-        int content_h_px = (int)((double)(rows - (show_hud ? 1 : 0)) * ((double)px_h / rows) + 0.5);
-        if (content_h_px < 1) content_h_px = 1;
+        if (px_w > 16384) px_w = 16384;
 
-        int step_line = (int)(((double)px_h / rows) * 3.0);
-        if (step_line < 24) step_line = 24;
-        int wstep = (int)(content_h_px * 0.15);
-        if (wstep < 40) wstep = 40;
-        int step_pg = (int)(content_h_px * 0.35);
-        if (step_pg < 50) step_pg = 50;
+        bool need_redraw = false;
+        bool should_exit = false;
+        int coalesced = 0;
 
-        bool redraw = true;
-        if (key == KEY_ESC) {
-            if (show_hud) {
-                show_hud = false;
-            } else {
-                redraw = false;
+        for (;;) {
+            if (key == KEY_EOF || key == 'q' || key == KEY_CTRL_C || key == 3) {
+                should_exit = true;
+                break;
             }
-        } else if (key == 'i') {
-            show_hud = !show_hud;
-        } else if (key == KEY_MOUSE_LEFT) {
-            if (show_hud && mouse_row == 1) {
-                int hit = find_tab_by_col(tabs, tab_count, active_tab, cols, mouse_col);
-                if (hit >= 0 && hit < tab_count && hit != active_tab)
-                    active_tab = hit;
+
+            int prev_tab = active_tab;
+            tab_t* t = &tabs[active_tab];
+            int content_rows = rows - (show_hud ? 1 : 0);
+            if (content_rows < 1) content_rows = 1;
+            int content_h_px = (int)((double)content_rows * ((double)px_h / (rows > 0 ? rows : 24)) + 0.5);
+            if (content_h_px < 1) content_h_px = 1;
+            if (content_h_px > 16384) content_h_px = 16384;
+
+            int step_line = (int)(((double)px_h / (rows > 0 ? rows : 24)) * 3.0);
+            if (step_line < 24) step_line = 24;
+            int wstep = (int)(content_h_px * 0.15);
+            if (wstep < 40) wstep = 40;
+            int step_pg = (int)(content_h_px * 0.35);
+            if (step_pg < 50) step_pg = 50;
+
+            bool key_redraw = true;
+            bool stop_drain = false;
+            bool layout_changed = false;
+
+            if (key == KEY_ESC) {
+                if (show_hud) {
+                    show_hud = false;
+                    layout_changed = true;
+                } else {
+                    key_redraw = false;
+                }
+            } else if (key == 'i') {
+                show_hud = !show_hud;
+                layout_changed = true;
+            } else if (key == KEY_MOUSE_LEFT) {
+                if (show_hud && mouse_row == 1) {
+                    int hit = find_tab_by_col(tabs, tab_count, active_tab, cols, mouse_col);
+                    if (hit >= 0 && hit < tab_count && hit != active_tab)
+                        active_tab = hit;
+                    else
+                        key_redraw = false;
+                } else if (show_hud) {
+                    show_hud = false;
+                    layout_changed = true;
+                } else {
+                    key_redraw = false;
+                }
+            } else if (key >= KEY_CTRL_1 && key <= KEY_CTRL_9) {
+                int target = key - KEY_CTRL_1;
+                if (target < tab_count)
+                    active_tab = target;
                 else
-                    redraw = false;
-            } else if (show_hud) {
-                show_hud = false;
-            } else {
-                redraw = false;
-            }
-        } else if (key >= KEY_CTRL_1 && key <= KEY_CTRL_9) {
-            int target = key - KEY_CTRL_1;
-            if (target < tab_count)
-                active_tab = target;
-            else
-                redraw = false;
-        } else if (key == KEY_CTRL_0) {
-            if (tab_count >= 10)
-                active_tab = 9;
-            else
-                redraw = false;
-        } else if (tab_count > 1 && key >= '1' && key <= '9') {
-            int target = key - '1';
-            if (target < tab_count)
-                active_tab = target;
-            else
-                redraw = false;
-        } else if (key == KEY_CTRL_TAB || key == ']' || key == KEY_PGDN) {
-            if (key == KEY_PGDN && t->virtual_y < t->max_scroll) {
+                    key_redraw = false;
+            } else if (key == KEY_CTRL_0) {
+                if (tab_count >= 10)
+                    active_tab = 9;
+                else
+                    key_redraw = false;
+            } else if (tab_count > 1 && key >= '1' && key <= '9') {
+                int target = key - '1';
+                if (target < tab_count)
+                    active_tab = target;
+                else
+                    key_redraw = false;
+            } else if (key == KEY_CTRL_TAB || key == ']' || key == KEY_PGDN) {
+                if (key == KEY_PGDN && t->virtual_y < t->max_scroll) {
+                    tab_set_scroll(t, t->virtual_y + step_pg);
+                } else if (tab_count > 1 && (key == KEY_CTRL_TAB || key == ']')) {
+                    active_tab = (active_tab + 1) % tab_count;
+                } else {
+                    tab_set_scroll(t, t->virtual_y + step_pg);
+                }
+            } else if (key == KEY_CTRL_SHIFT_TAB || key == '[') {
+                if (tab_count > 1) {
+                    active_tab = (active_tab + tab_count - 1) % tab_count;
+                } else {
+                    key_redraw = false;
+                }
+            } else if (key == KEY_CTRL_W) {
+                main_free_buffers();
+                free_tab(&tabs[active_tab]);
+                for (int i = active_tab; i < tab_count - 1; i++) tabs[i] = tabs[i + 1];
+                memset(&tabs[tab_count - 1], 0, sizeof(tab_t));
+                if (--tab_count == 0) {
+                    should_exit = true;
+                    break;
+                }
+                if (active_tab >= tab_count) active_tab = tab_count - 1;
+                need_redraw = true;
+                stop_drain = true;
+            } else if (key == KEY_WHEEL_DOWN) {
+                if (show_hud && mouse_row == 1 && tab_count > 1)
+                    active_tab = (active_tab + 1) % tab_count;
+                else
+                    tab_set_scroll(t, t->virtual_y + wstep);
+            } else if (key == KEY_WHEEL_UP) {
+                if (show_hud && mouse_row == 1 && tab_count > 1)
+                    active_tab = (active_tab + tab_count - 1) % tab_count;
+                else
+                    tab_set_scroll(t, t->virtual_y - wstep);
+            } else if (key == 'j' || key == KEY_DOWN) {
+                tab_set_scroll(t, t->virtual_y + step_line);
+            } else if (key == 'k' || key == KEY_UP) {
+                tab_set_scroll(t, t->virtual_y - step_line);
+            } else if (key == 'h' || key == KEY_LEFT) {
+                if (t->max_scroll_x > 0) {
+                    t->virtual_x -= 40;
+                    if (t->virtual_x < 0) t->virtual_x = 0;
+                } else {
+                    prev_page(t);
+                }
+            } else if (key == 'l' || key == KEY_RIGHT) {
+                if (t->max_scroll_x > 0) {
+                    t->virtual_x += 40;
+                    if (t->virtual_x > t->max_scroll_x) t->virtual_x = t->max_scroll_x;
+                } else {
+                    next_page(t);
+                }
+            } else if (key == ' ' || key == 'd') {
                 tab_set_scroll(t, t->virtual_y + step_pg);
-            } else if (tab_count > 1 && (key == KEY_CTRL_TAB || key == ']')) {
-                active_tab = (active_tab + 1) % tab_count;
-            } else {
-                tab_set_scroll(t, t->virtual_y + step_pg);
+            } else if (key == KEY_PGUP || key == 'u') {
+                tab_set_scroll(t, t->virtual_y - step_pg);
+            } else if (key == KEY_HOME || key == '<') {
+                tab_set_scroll(t, 0);
+            } else if (key == KEY_END || key == 'G' || key == '>') {
+                tab_set_scroll(t, t->max_scroll);
+            } else if (key == 'n' || key == 'J') {
+                if (t->search_hit_count > 0) {
+                    t->search_hit_idx = (t->search_hit_idx + 1) % t->search_hit_count;
+                    scroll_to_hit(t, t->search_hit_idx, px_w, content_h_px);
+                } else {
+                    next_page(t);
+                }
+            } else if (key == 'p' || key == 'N' || key == 'K') {
+                if (t->search_hit_count > 0) {
+                    t->search_hit_idx = (t->search_hit_idx + t->search_hit_count - 1) % t->search_hit_count;
+                    scroll_to_hit(t, t->search_hit_idx, px_w, content_h_px);
+                } else {
+                    prev_page(t);
+                }
+            } else if (key == 'f') {
+                t->fit = (t->fit == FIT_WIDTH) ? FIT_PAGE : FIT_WIDTH;
+                layout_changed = true;
+            } else if (key == 'D') {
+                t->dark = !t->dark;
+            } else if (key == '+' || key == '=') {
+                if (t->zoom_pct < MAX_ZOOM_PCT) {
+                    t->zoom_pct += 10;
+                    layout_changed = true;
+                }
+            } else if (key == '-' || key == '_') {
+                if (t->zoom_pct > MIN_ZOOM_PCT) {
+                    t->zoom_pct -= 10;
+                    layout_changed = true;
+                }
+            } else if (key == '0' || key == 'z' || key == 'Z') {
+                t->zoom_pct = DEFAULT_ZOOM_PCT;
+                layout_changed = true;
+            } else if (key == 'g') {
+                tab_set_scroll(t, t->virtual_y);
+                show_page_jump_prompt(tabs, tab_count, active_tab, show_hud);
+                need_redraw = false;
+                key_redraw = false;
+                stop_drain = true;
+            } else if (key == 'T') {
+                tab_set_scroll(t, t->virtual_y);
+                show_toc_modal(tabs, tab_count, active_tab, show_hud);
+                need_redraw = false;
+                key_redraw = false;
+                stop_drain = true;
+            } else if (key == '/') {
+                tab_set_scroll(t, t->virtual_y);
+                show_search_prompt(tabs, tab_count, active_tab, show_hud);
+                need_redraw = false;
+                key_redraw = false;
+                stop_drain = true;
+            } else if (key == KEY_RESIZE) {
+                term_get_size(&cols, &rows, &px_w, &px_h);
+                if (px_w > 16384) px_w = 16384;
+                layout_changed = true;
+            } else if (key != 'r') {
+                key_redraw = false;
             }
-        } else if (key == KEY_CTRL_SHIFT_TAB || key == '[') {
-            if (tab_count > 1) {
-                active_tab = (active_tab + tab_count - 1) % tab_count;
-            } else {
-                redraw = false;
+
+            if (active_tab != prev_tab && prev_tab >= 0 && prev_tab < tab_count && tabs[prev_tab].doc) {
+                pdf_release_cache(tabs[prev_tab].doc);
+                layout_changed = true;
             }
-        } else if (key == KEY_CTRL_W) {
-            main_free_buffers();
-            free_tab(&tabs[active_tab]);
-            for (int i = active_tab; i < tab_count - 1; i++) tabs[i] = tabs[i + 1];
-            memset(&tabs[tab_count - 1], 0, sizeof(tab_t));
-            if (--tab_count == 0) break;
-            if (active_tab >= tab_count) active_tab = tab_count - 1;
-        } else if (key == KEY_WHEEL_DOWN) {
-            if (show_hud && mouse_row == 1 && tab_count > 1)
-                active_tab = (active_tab + 1) % tab_count;
-            else
-                tab_set_scroll(t, t->virtual_y + wstep);
-        } else if (key == KEY_WHEEL_UP) {
-            if (show_hud && mouse_row == 1 && tab_count > 1)
-                active_tab = (active_tab + tab_count - 1) % tab_count;
-            else
-                tab_set_scroll(t, t->virtual_y - wstep);
-        } else if (key == 'j' || key == KEY_DOWN) {
-            tab_set_scroll(t, t->virtual_y + step_line);
-        } else if (key == 'k' || key == KEY_UP) {
-            tab_set_scroll(t, t->virtual_y - step_line);
-        } else if (key == 'h' || key == KEY_LEFT) {
-            if (t->max_scroll_x > 0) {
-                t->virtual_x -= 40;
-                if (t->virtual_x < 0) t->virtual_x = 0;
-            } else {
-                prev_page(t);
+
+            if (key_redraw) need_redraw = true;
+            tab_set_scroll(&tabs[active_tab], tabs[active_tab].virtual_y);
+
+            if (stop_drain || coalesced >= MAX_COALESCE_KEYS) break;
+
+            // Drain immediately queued non-blocking input so rapid scroll/zoom bursts coalesce into one frame
+            mouse_col = 0;
+            mouse_row = 0;
+            int next_key = term_read_key(0, &mouse_col, &mouse_row);
+            if (next_key == KEY_NONE) break;
+
+            if (layout_changed) {
+                int new_crows = rows - (show_hud ? 1 : 0);
+                if (new_crows < 1) new_crows = 1;
+                int new_ch = (int)((double)new_crows * ((double)px_h / (rows > 0 ? rows : 24)) + 0.5);
+                if (new_ch < 1) new_ch = 1;
+                if (new_ch > 16384) new_ch = 16384;
+                update_tab_layout(&tabs[active_tab], px_w, new_ch);
             }
-        } else if (key == 'l' || key == KEY_RIGHT) {
-            if (t->max_scroll_x > 0) {
-                t->virtual_x += 40;
-                if (t->virtual_x > t->max_scroll_x) t->virtual_x = t->max_scroll_x;
-            } else {
-                next_page(t);
-            }
-        } else if (key == ' ' || key == 'd') {
-            tab_set_scroll(t, t->virtual_y + step_pg);
-        } else if (key == KEY_PGUP || key == 'u') {
-            tab_set_scroll(t, t->virtual_y - step_pg);
-        } else if (key == KEY_HOME || key == '<') {
-            tab_set_scroll(t, 0);
-        } else if (key == KEY_END || key == 'G' || key == '>') {
-            tab_set_scroll(t, t->max_scroll);
-        } else if (key == 'n' || key == 'J') {
-            if (t->search_hit_count > 0) {
-                t->search_hit_idx = (t->search_hit_idx + 1) % t->search_hit_count;
-                scroll_to_hit(t, t->search_hit_idx, px_w, content_h_px);
-            } else {
-                next_page(t);
-            }
-        } else if (key == 'p' || key == 'N' || key == 'K') {
-            if (t->search_hit_count > 0) {
-                t->search_hit_idx = (t->search_hit_idx + t->search_hit_count - 1) % t->search_hit_count;
-                scroll_to_hit(t, t->search_hit_idx, px_w, content_h_px);
-            } else {
-                prev_page(t);
-            }
-        } else if (key == 'f') {
-            t->fit = (t->fit == FIT_WIDTH) ? FIT_PAGE : FIT_WIDTH;
-        } else if (key == 'D') {
-            t->dark = !t->dark;
-        } else if (key == '+' || key == '=') {
-            if (t->zoom_pct < MAX_ZOOM_PCT) t->zoom_pct += 10;
-        } else if (key == '-' || key == '_') {
-            if (t->zoom_pct > MIN_ZOOM_PCT) t->zoom_pct -= 10;
-        } else if (key == '0' || key == 'z' || key == 'Z') {
-            t->zoom_pct = DEFAULT_ZOOM_PCT;
-        } else if (key == 'g') {
-            show_page_jump_prompt(tabs, tab_count, active_tab, show_hud);
-            redraw = false;
-        } else if (key == 'T') {
-            show_toc_modal(tabs, tab_count, active_tab, show_hud);
-            redraw = false;
-        } else if (key == '/') {
-            show_search_prompt(tabs, tab_count, active_tab, show_hud);
-            redraw = false;
-        } else if (key != 'r') {
-            redraw = false;
+            key = next_key;
+            coalesced++;
         }
 
-        tab_set_scroll(t, t->virtual_y);
-        if (redraw) render_frame(tabs, tab_count, active_tab, show_hud);
+        if (should_exit) break;
+        if (need_redraw) render_frame(tabs, tab_count, active_tab, show_hud);
     }
 
     TRACE_SPAN_BEGIN(t_shutdown);

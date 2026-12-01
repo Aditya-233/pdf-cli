@@ -6,15 +6,136 @@
 
 extern const fz_document_handler pdf_document_handler;
 
+#define PDF_PAGE_CACHE_SLOTS 3
+#define PDF_PAGE_CACHE_MAX_DIM 4096
+#define PDF_PAGE_CACHE_MAX_ENTRY_BYTES (16U * 1024U * 1024U)
+#define PDF_PAGE_CACHE_MAX_BYTES (32U * 1024U * 1024U)
+
+typedef struct {
+    int page;
+    double scale;
+    fz_pixmap *pix;
+    size_t bytes;
+    uint64_t last_used;
+} pdf_cache_entry_t;
+
+struct pdf_page_cache {
+    pdf_cache_entry_t entries[PDF_PAGE_CACHE_SLOTS];
+    size_t total_bytes;
+    uint64_t tick;
+};
+
 static void dummy_warning_cb(void *user, const char *msg) {
     (void)user;
     (void)msg;
 }
 
+static void cache_drop_entry(fz_context *ctx, struct pdf_page_cache *cache, int idx) {
+    if (!ctx || !cache || idx < 0 || idx >= PDF_PAGE_CACHE_SLOTS) return;
+    pdf_cache_entry_t *e = &cache->entries[idx];
+    if (e->pix) {
+        fz_drop_pixmap(ctx, e->pix);
+        e->pix = nullptr;
+    }
+    if (cache->total_bytes >= e->bytes) {
+        cache->total_bytes -= e->bytes;
+    } else {
+        cache->total_bytes = 0;
+    }
+    e->page = -1;
+    e->scale = 0.0;
+    e->bytes = 0;
+    e->last_used = 0;
+}
+
+static void cache_clear_all(fz_context *ctx, struct pdf_page_cache *cache) {
+    if (!ctx || !cache) return;
+    for (int i = 0; i < PDF_PAGE_CACHE_SLOTS; i++) {
+        cache_drop_entry(ctx, cache, i);
+    }
+    cache->total_bytes = 0;
+}
+
+static pdf_cache_entry_t *cache_find(struct pdf_page_cache *cache, int page, double scale) {
+    if (!cache) return nullptr;
+    for (int i = 0; i < PDF_PAGE_CACHE_SLOTS; i++) {
+        pdf_cache_entry_t *e = &cache->entries[i];
+        if (e->pix && e->page == page && fabs(e->scale - scale) <= 1e-6) {
+            e->last_used = ++cache->tick;
+            return e;
+        }
+    }
+    return nullptr;
+}
+
+static int cache_select_slot(fz_context *ctx, struct pdf_page_cache *cache, size_t needed_bytes) {
+    if (!ctx || !cache || needed_bytes > PDF_PAGE_CACHE_MAX_BYTES) return -1;
+
+    // Evict least-recently-used entries until byte budget allows needed_bytes
+    while (cache->total_bytes + needed_bytes > PDF_PAGE_CACHE_MAX_BYTES) {
+        int lru = -1;
+        uint64_t best_tick = UINT64_MAX;
+        for (int i = 0; i < PDF_PAGE_CACHE_SLOTS; i++) {
+            if (cache->entries[i].pix && cache->entries[i].last_used < best_tick) {
+                best_tick = cache->entries[i].last_used;
+                lru = i;
+            }
+        }
+        if (lru < 0) break;
+        cache_drop_entry(ctx, cache, lru);
+    }
+
+    // Prefer an empty slot
+    for (int i = 0; i < PDF_PAGE_CACHE_SLOTS; i++) {
+        if (!cache->entries[i].pix) return i;
+    }
+
+    // Otherwise evict LRU slot
+    int lru = 0;
+    for (int i = 1; i < PDF_PAGE_CACHE_SLOTS; i++) {
+        if (cache->entries[i].last_used < cache->entries[lru].last_used) {
+            lru = i;
+        }
+    }
+    cache_drop_entry(ctx, cache, lru);
+    return lru;
+}
+
+static void blit_cached_slice(const fz_pixmap *src, int sx, int sy, int vw, int vh,
+                              fz_pixmap *dst, int dst_x, int dst_y) {
+    // Only fill destination region with white when requested slice extends outside src bounds
+    bool fully_inside = (sx >= 0 && sy >= 0 && sx + vw <= src->w && sy + vh <= src->h);
+    if (!fully_inside) {
+        size_t row_bytes = (size_t)vw * (size_t)dst->n;
+        for (int y = 0; y < vh; y++) {
+            unsigned char *drow = dst->samples + (ptrdiff_t)(dst_y + y) * dst->stride + (ptrdiff_t)dst_x * dst->n;
+            memset(drow, 0xFF, row_bytes);
+        }
+    }
+
+    int copy_x0 = (sx < 0) ? 0 : sx;
+    int copy_y0 = (sy < 0) ? 0 : sy;
+    int copy_x1 = (sx + vw > src->w) ? src->w : (sx + vw);
+    int copy_y1 = (sy + vh > src->h) ? src->h : (sy + vh);
+    if (copy_x1 <= copy_x0 || copy_y1 <= copy_y0) return;
+
+    int copy_w = copy_x1 - copy_x0;
+    int copy_h = copy_y1 - copy_y0;
+    int dx_off = dst_x + (copy_x0 - sx);
+    int dy_off = dst_y + (copy_y0 - sy);
+    size_t copy_bytes = (size_t)copy_w * (size_t)src->n;
+
+    for (int y = 0; y < copy_h; y++) {
+        const unsigned char *srow = src->samples + (ptrdiff_t)(copy_y0 + y) * src->stride + (ptrdiff_t)copy_x0 * src->n;
+        unsigned char *drow = dst->samples + (ptrdiff_t)(dy_off + y) * dst->stride + (ptrdiff_t)dx_off * dst->n;
+        memcpy(drow, srow, copy_bytes);
+    }
+}
+
 [[nodiscard]] pdf_doc_t *pdf_open(const char *path) {
     if (!path || !*path) return nullptr;
     TRACE_SPAN_BEGIN(t_open);
-    // Bounded MuPDF context store budget to prevent memory runaway
+    // Bounded MuPDF context store budget to prevent memory runaway while avoiding image decode thrashing
     fz_context *ctx = fz_new_context(nullptr, nullptr, PDFCLI_STORE_BUDGET);
     if (!ctx) {
         TRACE_SPAN_END(t_open, "pdf", "pdf.open", "\"page_count\":%d", 0);
@@ -92,6 +213,13 @@ static void dummy_warning_cb(void *user, const char *msg) {
         return nullptr;
     }
 
+    p->page_cache = (struct pdf_page_cache *)calloc(1, sizeof(struct pdf_page_cache));
+    if (p->page_cache) {
+        for (int i = 0; i < PDF_PAGE_CACHE_SLOTS; i++) {
+            p->page_cache->entries[i].page = -1;
+        }
+    }
+
     p->ctx = ctx;
     p->doc = doc;
     p->page_count = page_count;
@@ -99,8 +227,21 @@ static void dummy_warning_cb(void *user, const char *msg) {
     return p;
 }
 
+void pdf_release_cache(pdf_doc_t *p) {
+    if (!p || !p->ctx) return;
+    if (p->page_cache) {
+        cache_clear_all(p->ctx, p->page_cache);
+    }
+    fz_empty_store(p->ctx);
+}
+
 void pdf_close(pdf_doc_t *p) {
     if (!p) return;
+    if (p->page_cache) {
+        if (p->ctx) cache_clear_all(p->ctx, p->page_cache);
+        free(p->page_cache);
+        p->page_cache = nullptr;
+    }
     if (p->doc && p->ctx) fz_drop_document(p->ctx, p->doc);
     if (p->ctx) fz_drop_context(p->ctx);
     free(p);
@@ -162,45 +303,110 @@ bool pdf_render_page_slice(pdf_doc_t *p, int page, double scale, int sx, int sy,
     if (isnan(scale) || isinf(scale) || scale <= 0.0001 || scale > 10000.0) return false;
 
     TRACE_SPAN_BEGIN(t_slice);
+
+    // Fast path: check LRU rendered-page pixmap cache
+    if (p->page_cache && dst->n == 3 && dst->alpha == 0) {
+        pdf_cache_entry_t *hit = cache_find(p->page_cache, page, scale);
+        if (hit && hit->pix && hit->pix->samples) {
+            blit_cached_slice(hit->pix, sx, sy, vw, vh, dst, dst_x, dst_y);
+            TRACE_SPAN_END(t_slice, "pdf", "pdf.render_page_slice",
+                           "\"page\":%d,\"vw\":%d,\"vh\":%d,\"scale\":%.3f,\"cache_hit\":1",
+                           page, vw, vh, scale);
+            return true;
+        }
+    }
+
     bool ok = false;
     fz_page *pg = nullptr;
     fz_device *dev = nullptr;
     fz_pixmap *sub = nullptr;
+    fz_pixmap *cpix = nullptr;
     fz_var(pg);
     fz_var(dev);
     fz_var(sub);
+    fz_var(cpix);
     fz_var(ok);
 
     fz_try(p->ctx) {
         pg = fz_load_page(p->ctx, p->doc, page);
         if (pg) {
             fz_rect b = sanitize_page_bounds(fz_bound_page(p->ctx, pg));
+            int full_w = checked_scale_to_int((double)(b.x1 - b.x0), scale, 1, 1000000);
+            int full_h = checked_scale_to_int((double)(b.y1 - b.y0), scale, 1, 1000000);
 
-            fz_matrix ctm = fz_concat(fz_translate(-b.x0, -b.y0),
-                                      fz_concat(fz_scale((float)scale, (float)scale),
-                                                fz_translate((float)-sx, (float)-sy)));
+            bool can_cache = (p->page_cache != nullptr && dst->n == 3 && dst->alpha == 0 &&
+                              full_w > 0 && full_h > 0 &&
+                              full_w <= PDF_PAGE_CACHE_MAX_DIM && full_h <= PDF_PAGE_CACHE_MAX_DIM);
+            size_t entry_bytes = 0;
+            if (can_cache) {
+                entry_bytes = (size_t)full_w * (size_t)full_h * 3U;
+                if (entry_bytes > PDF_PAGE_CACHE_MAX_ENTRY_BYTES) {
+                    can_cache = false;
+                }
+            }
 
-            unsigned char *region = dst->samples + (ptrdiff_t)dst_y * dst->stride + (ptrdiff_t)dst_x * dst->n;
-            sub = fz_new_pixmap_with_data(p->ctx, dst->colorspace, vw, vh, nullptr, dst->alpha, (int)dst->stride, region);
-            if (sub) {
-                fz_clear_pixmap_with_value(p->ctx, sub, 0xFF);
-                dev = fz_new_draw_device(p->ctx, ctm, sub);
-                if (dev) {
-                    fz_run_page(p->ctx, pg, dev, fz_identity, nullptr);
-                    fz_close_device(p->ctx, dev);
-                    ok = true;
+            if (can_cache) {
+                int slot = cache_select_slot(p->ctx, p->page_cache, entry_bytes);
+                if (slot >= 0) {
+                    cpix = fz_new_pixmap_with_bbox(p->ctx, fz_device_rgb(p->ctx),
+                                                   fz_make_irect(0, 0, full_w, full_h), nullptr, 0);
+                    if (cpix) {
+                        fz_clear_pixmap_with_value(p->ctx, cpix, 0xFF);
+                        fz_matrix ctm = fz_concat(fz_translate(-b.x0, -b.y0),
+                                                  fz_scale((float)scale, (float)scale));
+                        dev = fz_new_draw_device(p->ctx, ctm, cpix);
+                        if (dev) {
+                            fz_run_page(p->ctx, pg, dev, fz_identity, nullptr);
+                            fz_close_device(p->ctx, dev);
+                            fz_drop_device(p->ctx, dev);
+                            dev = nullptr;
+
+                            pdf_cache_entry_t *e = &p->page_cache->entries[slot];
+                            e->page = page;
+                            e->scale = scale;
+                            e->pix = cpix;
+                            e->bytes = entry_bytes;
+                            e->last_used = ++p->page_cache->tick;
+                            p->page_cache->total_bytes += entry_bytes;
+                            cpix = nullptr; // Ownership transferred to cache
+
+                            blit_cached_slice(e->pix, sx, sy, vw, vh, dst, dst_x, dst_y);
+                            ok = true;
+                        }
+                    }
+                }
+            }
+
+            if (!ok) {
+                fz_matrix ctm = fz_concat(fz_translate(-b.x0, -b.y0),
+                                          fz_concat(fz_scale((float)scale, (float)scale),
+                                                    fz_translate((float)-sx, (float)-sy)));
+
+                unsigned char *region = dst->samples + (ptrdiff_t)dst_y * dst->stride + (ptrdiff_t)dst_x * dst->n;
+                sub = fz_new_pixmap_with_data(p->ctx, dst->colorspace, vw, vh, nullptr, dst->alpha, (int)dst->stride, region);
+                if (sub) {
+                    fz_clear_pixmap_with_value(p->ctx, sub, 0xFF);
+                    dev = fz_new_draw_device(p->ctx, ctm, sub);
+                    if (dev) {
+                        fz_run_page(p->ctx, pg, dev, fz_identity, nullptr);
+                        fz_close_device(p->ctx, dev);
+                        ok = true;
+                    }
                 }
             }
         }
     } fz_always(p->ctx) {
         if (dev) { fz_drop_device(p->ctx, dev); dev = nullptr; }
         if (sub) { fz_drop_pixmap(p->ctx, sub); sub = nullptr; }
+        if (cpix) { fz_drop_pixmap(p->ctx, cpix); cpix = nullptr; }
         if (pg) { fz_drop_page(p->ctx, pg); pg = nullptr; }
     } fz_catch(p->ctx) {
         ok = false;
     }
 
-    TRACE_SPAN_END(t_slice, "pdf", "pdf.render_page_slice", "\"page\":%d,\"vw\":%d,\"vh\":%d,\"scale\":%.3f", page, vw, vh, scale);
+    TRACE_SPAN_END(t_slice, "pdf", "pdf.render_page_slice",
+                   "\"page\":%d,\"vw\":%d,\"vh\":%d,\"scale\":%.3f,\"cache_hit\":0",
+                   page, vw, vh, scale);
     return ok;
 }
 
